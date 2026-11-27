@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+
+# 构建产物（Release 页提供编译好的 exe/APK）
+pc/dist/
+android/.gradle/
+android/app/build/
+android/protocol/build/
+android/build/
+*.apk
+*.exe
+local.properties
+
+# IDE
+.idea/
+*.iml
+.vscode/

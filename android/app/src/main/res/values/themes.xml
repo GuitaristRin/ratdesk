@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.RatDesk" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#0F1420</item>
+        <item name="android:statusBarColor">#0F1420</item>
+        <item name="android:navigationBarColor">#0F1420</item>
+        <item name="colorAccent">#4E7CFF</item>
+        <item name="android:textColor">#E9EDF5</item>
+        <item name="android:textColorHint">#7F8AA3</item>
+        <item name="android:colorControlActivated">#4E7CFF</item>
+    </style>
+</resources>
