@@ -16,3 +16,6 @@ local.properties
 .idea/
 *.iml
 .vscode/
+
+# Agent 生成产物（如决策看板静态页）
+.artifacts/
