@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.12"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.14"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -890,8 +890,24 @@ class ServerOps:
                     "error": "远程桌面需要图形会话（Windows 或 Linux/X11 被控端）"}
         q = a.get("quality") if a.get("quality") in QUALITY_PRESETS else "auto"
         mons = _monitors_or_default()
-        token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons)
-        return {"ok": True, "token": token, "quality": q, "monitors": mons}
+        # 控制端可报告自己的屏幕宽度：服务端据此限制分辨率缩放倍数。
+        # 手机横屏只有 ~2400px 宽，被控端 2560/4K 的原始分辨率传过去纯属浪费
+        # （编码 400 万像素、传输、解码、再缩小显示，每一步都白做）。
+        # 不传 = 不限制（PC 控制端保持原行为，向后兼容）。
+        try:
+            view_w = int(a.get("view_w") or 0)
+        except (TypeError, ValueError):
+            view_w = 0
+        max_scale = 1
+        if view_w > 0:
+            main_w = max((m.get("w", 0) for m in mons), default=0)
+            if main_w > view_w:
+                # 缩小倍数 = 原始宽度 / 控制端宽度，向上取整，封顶 4
+                max_scale = min(4, max(1, -(-main_w // view_w)))
+        token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
+                           max_scale=max_scale)
+        return {"ok": True, "token": token, "quality": q, "monitors": mons,
+                "max_scale": max_scale}
 
     def op_msg(self, a):
         text = str(a.get("text") or "")
@@ -3375,8 +3391,10 @@ def desktop_stream_loop(tls, rec):
         hot_until = 0.0            # 输入之后的一小段时间：连续追帧
         t_next = t_hot = 0.0
         changed_last = False       # 上一屏是否发了帧
-        auto_scale = 1
+        base_scale = max(1, int(rec.get("max_scale") or 1))   # 控制端屏幕宽度决定的下限
+        auto_scale = base_scale
         slow = fast = 0
+        scale_switch_t = 0.0       # 上次自适应切换时刻：4 秒驻留，防止来回切造成画质闪烁
         while True:
             q = rec.get("quality", "auto")
             p_scale, fps_max, level = QUALITY_PRESETS.get(q, QUALITY_PRESETS["auto"])
@@ -3549,14 +3567,18 @@ def desktop_stream_loop(tls, rec):
                     slow = 0
                 else:
                     slow = fast = 0
-                if slow >= 8 and auto_scale < 2:
-                    auto_scale = 2
+                if slow >= 8 and auto_scale < 2 * base_scale and time.perf_counter() - scale_switch_t > 4.0:
+                    auto_scale = 2 * base_scale
                     slow = fast = 0
-                    _log("画质自适应：编码 %.0fms 超预算，降到半分辨率" % (t_enc * 1000))
-                elif fast >= 30 and auto_scale > 1:
-                    auto_scale = 1
+                    scale_switch_t = time.perf_counter()
+                    _log("画质自适应：编码 %.0fms 超预算，降到半分辨率（至少维持 4 秒）"
+                         % (t_enc * 1000))
+                elif fast >= 30 and auto_scale > base_scale and time.perf_counter() - scale_switch_t > 4.0:
+                    auto_scale = base_scale
                     slow = fast = 0
-                    _log("画质自适应：编码 %.0fms 恢复正常，切回原始分辨率" % (t_enc * 1000))
+                    scale_switch_t = time.perf_counter()
+                    _log("画质自适应：编码 %.0fms 恢复正常，切回原始分辨率"
+                         % (t_enc * 1000))
             # 帧间节奏 = max(帧率上限, 上一帧发送耗时)。链路饱和时按它的
             # 实际吞吐走，TCP 队列保持在 1 帧左右，延迟稳定在一帧时间内。
             t_next = t0 + max(budget, t_send)

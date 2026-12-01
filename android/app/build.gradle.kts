@@ -12,8 +12,12 @@ android {
         applicationId = "ratdesk.android"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "0.1"
+        versionCode = 4
+        versionName = "0.4"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {

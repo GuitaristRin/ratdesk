@@ -88,6 +88,22 @@ class MainActivity : AppCompatActivity() {
         }
         col.addView(title("RatDesk"))
 
+        // 上次崩溃过？给个入口直接看堆栈（截图/复制即可反馈）
+        runCatching {
+            if (RatDeskApp.crashFile(this).exists()) {
+                col.addView(TextView(this).apply {
+                    text = "⚠ 上次启动崩溃过 —— 点此查看原因"
+                    textSize = 14f
+                    setTextColor(0xFFFF8A80.toInt())
+                    gravity = Gravity.CENTER
+                    setPadding(0, 0, 0, pad)
+                    setOnClickListener {
+                        startActivity(Intent(this@MainActivity, CrashActivity::class.java))
+                    }
+                })
+            }
+        }
+
         fun label(s: String) = TextView(this).apply {
             text = s; textSize = 13f; setTextColor(0xFF7F8AA3.toInt())
         }
@@ -127,7 +143,12 @@ class MainActivity : AppCompatActivity() {
         col.addView(btn)
         btn.setOnClickListener { doConnect() }
 
-        col.addView(label("最近连接（长按删除）")).also { (it as TextView).setPadding(0, pad * 2, 0, 0) }
+        // 注意：addView() 返回 void（Kotlin 里是 Unit），不能在它后面链式取返回值。
+        // 原写法 col.addView(label(...)).also { it as TextView } 会在运行时抛
+        // ClassCastException: kotlin.Unit cannot be cast to TextView —— 启动即闪退。
+        val recentLabel = label("最近连接（长按删除）")
+        recentLabel.setPadding(0, pad * 2, 0, 0)
+        col.addView(recentLabel)
         listLayout = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(listLayout)
 

@@ -16,3 +16,6 @@ local.properties
 .idea/
 *.iml
 .vscode/
+
+# Kotlin build cache
+android/.kotlin/
