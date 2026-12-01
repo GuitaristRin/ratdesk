@@ -56,6 +56,13 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        // 边到边必须在 setContentView 之前设置：AppCompat 的内容视图在 setContentView
+        // 时就按系统栏内边距布局，之后再改 decor 不生效（实测 ColorOS 仍留 115px 导航栏）
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
 
         val host = intent.getStringExtra("host") ?: run { finish(); return }
         val port = intent.getIntExtra("port", 47777)
@@ -570,6 +577,14 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         window.setStatusBarColor(Color.TRANSPARENT)
         @Suppress("DEPRECATION")
         window.setNavigationBarColor(Color.TRANSPARENT)
+        // 真正铺满：旧版 FLAG 在部分 ROM 上内容仍会被导航栏挤进来
+        // （实测 ColorOS：窗口只有 2285/2400 宽，画面偏一侧、触控区少 115px）。
+        // setDecorFitsSystemWindows(false) 让内容延伸到系统栏下；刘海区也用起来。
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            window.setDecorFitsSystemWindows(false)
+            window.attributes.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {

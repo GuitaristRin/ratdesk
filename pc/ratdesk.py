@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.14"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.15"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -901,8 +901,9 @@ class ServerOps:
         max_scale = 1
         if view_w > 0:
             main_w = max((m.get("w", 0) for m in mons), default=0)
-            if main_w > view_w:
-                # 缩小倍数 = 原始宽度 / 控制端宽度，向上取整，封顶 4
+            # 只在被控端明显更宽时才降分辨率（1.4 倍以上）：
+            # 1920 屏对 1728 视口只差 11%，砍半分辨率省不了多少、画质却明显掉。
+            if main_w > view_w * 1.4:
                 max_scale = min(4, max(1, -(-main_w // view_w)))
         token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
                            max_scale=max_scale)
@@ -2005,6 +2006,77 @@ if _DESKTOP_OK:
     _gdi32.DeleteObject.argtypes = [_VP]
     _gdi32.DeleteDC.argtypes = [_VP]
 
+    # ---- 共享抓屏缓存：多个桌面会话并发时，屏幕 BitBlt 只做一次 ----
+    # GDI 的屏幕 BitBlt 要等合成器节拍（约 16ms）；两个会话各自抓屏会在驱动层
+    # 串行化，互相拖慢（实测单会话 15ms → 双会话 39ms，两端帧率都掉一半）。
+    # 做法：整屏真抓 16ms 一次进共享 DIB；各会话从共享 DIB 做内存→内存的
+    # BitBlt/StretchBlt（纯内存操作，不等节拍，约 1~3ms），互不挤占。
+    _SHARED_GRAB = {"lock": threading.Lock(), "md": None, "hdib": None,
+                    "arr": None, "w": 0, "h": 0, "t": 0.0, "ok_src": None}
+
+    def _shared_grab_refresh(self, vw, vh):
+        """确保共享 DIB 里有 12ms 内的整屏帧。失败返回 None（调用方走老路径）。"""
+        sg = _SHARED_GRAB
+        with sg["lock"]:
+            now = time.perf_counter()
+            if sg["hdib"] is None or sg["w"] != vw or sg["h"] != vh:
+                if sg["hdib"]:
+                    try:
+                        _gdi32.DeleteObject(sg["hdib"])
+                        _gdi32.DeleteDC(sg["md"])
+                    except Exception:
+                        pass
+                    sg["hdib"] = None
+                hdc = self._screen_dc()
+                md = _gdi32.CreateCompatibleDC(hdc)
+                bmi = _BMIH()
+                bmi.biSize = _ct.sizeof(_BMIH)
+                bmi.biWidth, bmi.biHeight = vw, -vh
+                bmi.biPlanes, bmi.biBitCount = 1, 32
+                bits = _VP()
+                hdib = _gdi32.CreateDIBSection(hdc, _ct.byref(bmi), 0,
+                                               _ct.byref(bits), None, 0)
+                if not hdib or not bits.value:
+                    if hdib:
+                        _gdi32.DeleteObject(hdib)
+                    _gdi32.DeleteDC(md)
+                    return None
+                _gdi32.SelectObject(md, hdib)
+                sg.update(md=md, hdib=hdib, arr=None, w=vw, h=vh, t=0.0)
+            if now - sg["t"] > 0.012:
+                ok = 0
+                src = None
+                hdc = self._screen_dc()
+                if hdc:
+                    ok = _gdi32.BitBlt(sg["md"], 0, 0, vw, vh, hdc, 0, 0, 0x00CC0020)
+                    src = "BitBlt"
+                if not ok:
+                    desk = _user32.GetDesktopWindow()
+                    alt = _user32.GetDC(desk) if desk else None
+                    if alt:
+                        try:
+                            ok = _gdi32.BitBlt(sg["md"], 0, 0, vw, vh, alt, 0, 0, 0x00CC0020)
+                            src = "BitBlt/桌面DC"
+                        finally:
+                            try:
+                                _user32.ReleaseDC(desk, alt)
+                            except Exception:
+                                pass
+                if not ok:
+                    try:
+                        if _user32.PrintWindow(_user32.GetDesktopWindow(), sg["md"], 2):
+                            ok, src = 1, "PrintWindow"
+                    except Exception:
+                        pass
+                if ok:
+                    sg["t"] = now
+                    if src != sg["ok_src"]:
+                        sg["ok_src"] = src
+                        _log("共享抓屏: %s %dx%d" % (src, vw, vh))
+                else:
+                    return None
+            return sg
+
     class _Grabber:
         """GDI 抓屏：DIB section 直读（省掉 GetDIBits 的二次拷贝）。
 
@@ -2098,18 +2170,39 @@ if _DESKTOP_OK:
 
             ok = 0
             used = None
-            if scale == 1:
-                ok = _gdi32.BitBlt(md, 0, 0, sw, sh, hdc, mx, my, 0x00CC0020)      # SRCCOPY
-                used = "BitBlt"
-            else:
-                # HALFTONE：缩小取样时做平滑过滤，半分辨率下文字/线条不发锯齿；
-                # 部分驱动不支持时退回 COLORONCOLOR（丢像素，画质差但总能用）
-                _gdi32.SetStretchBltMode(md, 4)
-                ok = _gdi32.StretchBlt(md, 0, 0, sw, sh, hdc, mx, my, mw, mh, 0x00CC0020)
-                if not ok:
-                    _gdi32.SetStretchBltMode(md, 3)
+            # 首选：共享 DIB（多会话并发时屏幕只真抓一次；单会话也省 vsync 等待的竞争）
+            try:
+                vw, vh = _physical_desktop()
+                sg = self._shared_grab_refresh(vw, vh)
+            except Exception:
+                sg = None
+            if sg is not None:
+                with sg["lock"]:
+                    if scale == 1 and (mx, my, mw, mh) == (0, 0, vw, vh):
+                        ok = _gdi32.BitBlt(md, 0, 0, sw, sh, sg["md"], mx, my, 0x00CC0020)
+                    else:
+                        _gdi32.SetStretchBltMode(md, 4)
+                        ok = _gdi32.StretchBlt(md, 0, 0, sw, sh, sg["md"],
+                                               mx, my, mw, mh, 0x00CC0020)
+                        if not ok:
+                            _gdi32.SetStretchBltMode(md, 3)
+                            ok = _gdi32.StretchBlt(md, 0, 0, sw, sh, sg["md"],
+                                                   mx, my, mw, mh, 0x00CC0020)
+                used = "共享DIB" if ok else None
+
+            if not ok and hdc:                           # 老路径 1：直接抓屏
+                if scale == 1:
+                    ok = _gdi32.BitBlt(md, 0, 0, sw, sh, hdc, mx, my, 0x00CC0020)      # SRCCOPY
+                    used = "BitBlt"
+                else:
+                    # HALFTONE：缩小取样时做平滑过滤，半分辨率下文字/线条不发锯齿；
+                    # 部分驱动不支持时退回 COLORONCOLOR（丢像素，画质差但总能用）
+                    _gdi32.SetStretchBltMode(md, 4)
                     ok = _gdi32.StretchBlt(md, 0, 0, sw, sh, hdc, mx, my, mw, mh, 0x00CC0020)
-                used = "StretchBlt"
+                    if not ok:
+                        _gdi32.SetStretchBltMode(md, 3)
+                        ok = _gdi32.StretchBlt(md, 0, 0, sw, sh, hdc, mx, my, mw, mh, 0x00CC0020)
+                    used = "StretchBlt"
 
             if not ok:                               # 备用 1：换源 DC
                 desk = _user32.GetDesktopWindow()
@@ -3567,8 +3660,9 @@ def desktop_stream_loop(tls, rec):
                     slow = 0
                 else:
                     slow = fast = 0
-                if slow >= 8 and auto_scale < 2 * base_scale and time.perf_counter() - scale_switch_t > 4.0:
-                    auto_scale = 2 * base_scale
+                if (slow >= 8 and base_scale == 1 and auto_scale < 2
+                        and time.perf_counter() - scale_switch_t > 4.0):
+                    auto_scale = 2
                     slow = fast = 0
                     scale_switch_t = time.perf_counter()
                     _log("画质自适应：编码 %.0fms 超预算，降到半分辨率（至少维持 4 秒）"
