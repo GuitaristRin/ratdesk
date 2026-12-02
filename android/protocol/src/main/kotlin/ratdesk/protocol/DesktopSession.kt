@@ -33,6 +33,7 @@ class DesktopSession(
         fun onPaused(s: DesktopSession, reason: String, msg: String) {}
         fun onResumed(s: DesktopSession) {}
         fun onCursor(s: DesktopSession, shape: String) {}
+        fun onCursorState(s: DesktopSession, shape: String, x: Int, y: Int, visible: Boolean) {}
         fun onClip(s: DesktopSession, text: String) {}
         fun onEnded(s: DesktopSession, msg: String) {}
         fun onError(s: DesktopSession, err: String) {}
@@ -65,6 +66,12 @@ class DesktopSession(
     @Volatile var paused: Pair<String, String>? = null
     @Volatile var cursorShape = "arrow"
         private set
+    @Volatile var cursorX = -1
+        private set
+    @Volatile var cursorY = -1
+        private set
+    @Volatile var cursorVisible = true
+        private set
     @Volatile var closed = false
         private set
     @Volatile var err: String? = null
@@ -77,9 +84,14 @@ class DesktopSession(
     private val json = Json { ignoreUnknownKeys = true }
 
     // ---- 输入发送：所有上行键鼠事件经专用线程写出（主线程禁止网络 IO）----
-    private val inputQueue = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
-    @Volatile private var pendingMm: JsonObject? = null
-    private val MM_FLUSH = buildJsonObject { put("op", "__mm_flush") }   // 占位：把 pendingMm 发出去
+    private sealed class OutItem {
+        class AbsMove(var x: Int, var y: Int) : OutItem()
+        class RelMove(var dx: Int, var dy: Int) : OutItem()
+        class Raw(val json: JsonObject) : OutItem()
+    }
+    private val qLock = ReentrantLock()
+    private val qCond = qLock.newCondition()
+    private val outQueue = ArrayDeque<OutItem>()
     private val sender: Thread
 
     init {
@@ -129,48 +141,54 @@ class DesktopSession(
     // ============================ 输入（上行） ============================
     //
     // 关键：Android 禁止在主线程做网络 IO（NetworkOnMainThreadException）。
-    // 输入事件来自 UI 线程的 onTouchEvent，所以这里只入队，
-    // 由专用发送线程串行写 socket —— 既合规又天然保序。
-    // mm（鼠标移动）频率极高，队列里只保留最新一条：中间位置没有意义，
-    // 合并后延迟更低，也不会把按键事件挤在后面。
+    // 输入事件来自 UI 线程的触摸/外设回调，所以这里只入队，
+    // 由专用发送线程串行写 socket —— 既合规又严格保序。
+    // 队尾连续的 mm 覆盖为最新位置，连续的 mr 累加位移（不丢外接鼠标行程），
+    // 一旦有按键/滚轮入队就自然切分，保证“先移动到位再点击”。
 
-    /** UI 线程调用：投递一个输入事件。 */
+    /** UI 线程调用：投递一个普通输入事件（按键/滚轮/控制）。 */
     private fun enqueue(obj: JsonObject) {
         if (closed) return
-        if (obj["op"]?.toString()?.trim('"') == "mm") {
-            pendingMm = obj                      // 合并：只留最新的位置
-            if (inputQueue.size == 0) inputQueue.offer(MM_FLUSH)   // 队列空才唤醒，避免堆积
-        } else {
-            inputQueue.offer(obj)                // 按键/滚轮等：严格保序
+        qLock.withLock {
+            outQueue.addLast(OutItem.Raw(obj))
+            qCond.signalAll()
         }
     }
 
     private fun senderLoop() {
         while (!closed) {
-            val item = try {
-                inputQueue.take()
-            } catch (_: InterruptedException) {
-                break
+            val item: OutItem = qLock.withLock {
+                while (outQueue.isEmpty() && !closed) {
+                    try {
+                        qCond.await()
+                    } catch (_: InterruptedException) {
+                        return
+                    }
+                }
+                if (closed || outQueue.isEmpty()) return
+                outQueue.removeFirst()
             }
-            if (item === MM_FLUSH) {
-                // 先把队列里排在后面的按键前的最新 mm 发掉，再继续
-                val mm = pendingMm
-                pendingMm = null
-                if (mm != null) writeSocket(mm)
-            } else {
-                // 发按键前，先把积压的 mm 发出去，保证"先移动到位再点击"
-                val mm = pendingMm
-                pendingMm = null
-                if (mm != null) writeSocket(mm)
-                writeSocket(item)
+            val obj = when (item) {
+                is OutItem.AbsMove -> buildJsonObject {
+                    put("op", "mm"); put("x", item.x); put("y", item.y)
+                }
+                is OutItem.RelMove -> {
+                    if (item.dx == 0 && item.dy == 0) continue
+                    buildJsonObject {
+                        put("op", "mr"); put("dx", item.dx); put("dy", item.dy)
+                    }
+                }
+                is OutItem.Raw -> item.json
             }
+            writeSocket(obj)
         }
     }
 
     private fun writeSocket(obj: JsonObject) {
         try {
             input.sendJson(obj)
-            if (obj["op"]?.toString()?.trim('"') != "mm") {
+            val op = obj["op"]?.toString()?.trim('"')
+            if (op != "mm" && op != "mr") {
                 System.err.println("RatDeskIn: sent: $obj")
             }
         } catch (e: Exception) {
@@ -178,12 +196,35 @@ class DesktopSession(
         }
     }
 
-    /** 鼠标移动（帧空间坐标）。 */
-    fun mouseMove(x: Int, y: Int) = enqueue(buildJsonObject {
-        put("op", "mm"); put("x", x); put("y", y)
-    })
+    /** 鼠标绝对移动（帧空间坐标）。 */
+    fun mouseMove(x: Int, y: Int) {
+        if (closed) return
+        qLock.withLock {
+            val tail = outQueue.lastOrNull()
+            if (tail is OutItem.AbsMove) {
+                tail.x = x; tail.y = y
+            } else {
+                outQueue.addLast(OutItem.AbsMove(x, y))
+            }
+            qCond.signalAll()
+        }
+    }
 
-    /** btn: 1=左 2=右 3=中。 */
+    /** 鼠标相对移动（外接鼠标指针捕获 / 游戏视角）。 */
+    fun mouseMoveRel(dx: Int, dy: Int) {
+        if (closed || (dx == 0 && dy == 0)) return
+        qLock.withLock {
+            val tail = outQueue.lastOrNull()
+            if (tail is OutItem.RelMove) {
+                tail.dx += dx; tail.dy += dy
+            } else {
+                outQueue.addLast(OutItem.RelMove(dx, dy))
+            }
+            qCond.signalAll()
+        }
+    }
+
+    /** btn: 1=左 2=右 3=中 4=X1(后退) 5=X2(前进)。 */
     fun mouseDown(btn: Int) = enqueue(buildJsonObject {
         put("op", "md"); put("btn", btn)
     })
@@ -254,6 +295,15 @@ class DesktopSession(
         when (s("op")) {
             "cursor" -> {
                 cursorShape = s("shape").ifEmpty { "arrow" }
+                val cx = m["x"]?.toString()?.trim('"')?.toIntOrNull()
+                val cy = m["y"]?.toString()?.trim('"')?.toIntOrNull()
+                val cvis = m["vis"]?.toString()?.trim('"')?.let { it == "true" } ?: true
+                if (cx != null && cy != null) {
+                    cursorX = cx
+                    cursorY = cy
+                    cursorVisible = cvis
+                    listener?.onCursorState(this, cursorShape, cx, cy, cvis)
+                }
                 listener?.onCursor(this, cursorShape)
             }
             "clip" -> listener?.onClip(this, s("text"))
@@ -377,6 +427,7 @@ class DesktopSession(
         // 先把 bye 直接写出（此时还在调用线程，不能走队列：closed 一置位队列就不再接收）
         try { input.sendJson(buildJsonObject { put("op", "bye") }) } catch (_: Exception) {}
         closed = true
+        qLock.withLock { qCond.signalAll() }
         sender.interrupt()
         try { stream.close() } catch (_: Exception) {}
         try { input.close() } catch (_: Exception) {}

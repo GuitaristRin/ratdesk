@@ -88,11 +88,27 @@ object CheckMain {
                 check("mouse-remote", true, "已发送（远端无法读回，仅验证无错误）")
             }
 
-            // 键盘：Shift 按下/抬起（服务端无回读，仅验证链路不报错）
-            ds.keyDown(0x10)
+            // 相对鼠标移动：在当前位置基础上偏移（外接鼠标指针捕获路径）
+            if (self) {
+                val before = MouseInfo.getPointerInfo()?.location
+                ds.mouseMoveRel(30, 20)
+                Thread.sleep(300)
+                val after = MouseInfo.getPointerInfo()?.location
+                val relOk = before != null && after != null &&
+                        after.x > before.x && after.y > before.y
+                check("mouse-rel(+30,+20)", relOk,
+                      "before=(${before?.x},${before?.y}) after=(${after?.x},${after?.y})")
+            } else {
+                ds.mouseMoveRel(20, 10)
+                Thread.sleep(200)
+                check("mouse-rel-remote", !ds.closed, "已发送相对位移")
+            }
+
+            // 键盘：左右修饰键按下/抬起（服务端无回读，仅验证链路不报错）
+            ds.keyDown(0xA0)
             Thread.sleep(150)
-            ds.keyUp(0x10)
-            check("keyboard", !ds.closed, "shift down/up 已发送")
+            ds.keyUp(0xA0)
+            check("keyboard", !ds.closed, "lshift down/up 已发送")
 
             // 画质切换 + 重同步
             ds.setQuality("fluent")
