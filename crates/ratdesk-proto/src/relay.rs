@@ -47,7 +47,7 @@ pub struct Reply {
 
 /// 逐字节读到 `\n`（不含），超过 [`LINE_MAX`] 报错。
 /// 必须逐字节读：换行之后的字节属于随后的 TLS 流，不能被缓冲吞掉。
-pub fn read_line<R: Read>(r: &mut R) -> Result<String> {
+pub fn read_line<R: Read + ?Sized>(r: &mut R) -> Result<String> {
     let mut buf = Vec::new();
     loop {
         if buf.len() >= LINE_MAX {
@@ -67,7 +67,7 @@ pub fn read_line<R: Read>(r: &mut R) -> Result<String> {
 }
 
 /// 写一行 JSON + `\n`。
-pub fn write_line<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
+pub fn write_line<W: Write + ?Sized, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
     let mut line = serde_json::to_vec(msg)?;
     if line.len() >= LINE_MAX {
         return Err(ProtoError::TooLarge {

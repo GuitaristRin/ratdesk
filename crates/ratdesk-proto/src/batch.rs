@@ -8,7 +8,7 @@ use crate::{ProtoError, Result};
 pub const REL_MAX: u32 = 4096;
 
 /// 写一个条目头；调用方随后写 `size` 个字节的文件内容。
-pub fn write_entry_header<W: Write>(w: &mut W, rel: &str, size: u64) -> Result<()> {
+pub fn write_entry_header<W: Write + ?Sized>(w: &mut W, rel: &str, size: u64) -> Result<()> {
     let rel = validate_rel(rel)?.join("/");
     let bytes = rel.as_bytes();
     let len = u32::try_from(bytes.len()).map_err(|_| ProtoError::Malformed("批量路径过长"))?;
@@ -22,13 +22,13 @@ pub fn write_entry_header<W: Write>(w: &mut W, rel: &str, size: u64) -> Result<(
 }
 
 /// 写结束标记（`u32 0`）。
-pub fn write_eof<W: Write>(w: &mut W) -> Result<()> {
+pub fn write_eof<W: Write + ?Sized>(w: &mut W) -> Result<()> {
     w.write_all(&0u32.to_be_bytes())?;
     Ok(())
 }
 
 /// 读一个条目头；读到结束标记返回 `Ok(None)`。名长超过 [`REL_MAX`] 或不是 UTF-8 时报错。
-pub fn read_entry_header<R: Read>(r: &mut R) -> Result<Option<(String, u64)>> {
+pub fn read_entry_header<R: Read + ?Sized>(r: &mut R) -> Result<Option<(String, u64)>> {
     let mut len_buf = [0u8; 4];
     r.read_exact(&mut len_buf)?;
     let len = u32::from_be_bytes(len_buf);
