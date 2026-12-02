@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.16"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.17"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -401,9 +401,26 @@ def fp_display(fp):
 # 线路协议：4字节大端长度 + JSON(UTF-8)；数据通道为定长原始流
 # ---------------------------------------------------------------------------
 
+def _pack_msg(obj):
+    data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return struct.pack(">I", len(data)) + data
+
+
 def send_msg(sock, obj):
-    data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(data)) + data)
+    sock.sendall(_pack_msg(obj))
+
+
+def _tune_desktop_sock(sock):
+    """桌面交互连接用 256KB 缓冲（而非文件传输的 4MB）：避免慢链路上内核积压几十帧造成高延迟。"""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+    except OSError:
+        pass
 
 
 def recv_exact(sock, n):
@@ -905,10 +922,11 @@ class ServerOps:
             # 1920 屏对 1728 视口只差 11%，砍半分辨率省不了多少、画质却明显掉。
             if main_w > view_w * 1.4:
                 max_scale = min(4, max(1, -(-main_w // view_w)))
+        use_ack = bool(a.get("ack"))
         token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
-                           max_scale=max_scale)
+                           max_scale=max_scale, use_ack=use_ack, sent_seq=0, acked_seq=0)
         return {"ok": True, "token": token, "quality": q, "monitors": mons,
-                "max_scale": max_scale}
+                "max_scale": max_scale, "ack": use_ack}
 
     def op_msg(self, a):
         text = str(a.get("text") or "")
@@ -971,6 +989,10 @@ class ServerOps:
         d.update(_mem_info())
         return {"ok": True, **d}
 
+    def op_ping(self, a):
+        """轻量延迟探测：原样回传 ok，供控制端实时测 RTT。"""
+        return {"ok": True}
+
     def op_speed_begin(self, a):
         mb = min(int(a.get("mb") or 256), SPEED_CAP)
         token = TOKENS.new(mode="speed", size=mb * 1024 * 1024, direction=a.get("dir") or "down")
@@ -990,6 +1012,7 @@ def handle_data_conn(tls, peer, hdr):
             _log("数据连接被拒 <- %s：令牌无效或过期" % (peer[0],))
             return
         if rec["mode"] == "desktop":
+            _tune_desktop_sock(tls)
             # 远程桌面走两条连接：desktop_stream 下行帧流 / desktop_input 上行键鼠
             if hdr.get("mode") == "desktop_input":
                 desktop_input_loop(tls, rec)
@@ -3429,39 +3452,43 @@ def _send_frame(tls, sw, sh, scale, rects, raw, full, level):
     n = len(raw)
     bounds = [(a, min(a + CH, n)) for a in range(0, n, CH)]
     head = _frame_header(sw, sh, scale, rects, full, len(bounds), n)
-    t_s0 = time.perf_counter()
-    tls.sendall(struct.pack(">I", len(head)) + head)
-    sent = 4 + len(head)
     if n <= _DESKTOP_SYNC_MAX:
-        # 小帧（鼠标移动、局部刷新这类最常见的交互帧）就地同步压缩：
-        # 丢给线程池要等它被调度，在 CPU 紧张的机器上反而比压缩本身还慢
+        # 小帧（鼠标移动、局部刷新这类最常见的交互帧）就地同步压缩，
+        # 并把帧头与所有分块拼成一次 sendall：省去多次 TLS 记录头与 TCP 分片。
+        parts = [struct.pack(">I", len(head)), head]
         for a, b in bounds:
             c = zlib.compress(raw[a:b], level)
             if len(c) >= (b - a) * 0.90:
                 c = raw[a:b]
-            tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                                  struct.pack(">II", len(c), b - a), c]))
-            sent += 4 + 8 + len(c)
-        return sent, time.perf_counter() - t_s0
+            parts.append(struct.pack(">III", len(c) + 8, len(c), b - a))
+            parts.append(c)
+        blob = b"".join(parts)
+        t_s0 = time.perf_counter()
+        tls.sendall(blob)
+        return len(blob), time.perf_counter() - t_s0
     pool = _zpool()
-    # 后面的块先丢给线程池在后台压，当前线程就地压首块并立刻发出：
-    # 首块如果也走线程池，就得先等它被调度，这段等待比压缩本身还长
+    # 后面的块先丢给线程池在后台压，当前线程就地压首块，并把帧头 + 首块合并一次发出
     futs = [pool.submit(zlib.compress, raw[a:b], level) for a, b in bounds[1:]]
     a, b = bounds[0]
     c = zlib.compress(raw[a:b], level)
     if len(c) >= (b - a) * 0.90:
         c = raw[a:b]
-    tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                          struct.pack(">II", len(c), b - a), c]))
-    sent += 4 + 8 + len(c)
+    first_blob = b"".join([struct.pack(">I", len(head)), head,
+                           struct.pack(">III", len(c) + 8, len(c), b - a), c])
+    t_s0 = time.perf_counter()
+    tls.sendall(first_blob)
+    t_send = time.perf_counter() - t_s0
+    sent = len(first_blob)
     for (a, b), f in zip(bounds[1:], futs):
         c = f.result()
         if len(c) >= (b - a) * 0.90:
             c = raw[a:b]
-        tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                              struct.pack(">II", len(c), b - a), c]))
-        sent += 4 + 8 + len(c)
-    return sent, time.perf_counter() - t_s0
+        blk = b"".join([struct.pack(">III", len(c) + 8, len(c), b - a), c])
+        t_s0 = time.perf_counter()
+        tls.sendall(blk)
+        t_send += time.perf_counter() - t_s0
+        sent += len(blk)
+    return sent, t_send
 
 
 def _png_chunk(tag, payload):
@@ -3513,6 +3540,10 @@ def desktop_stream_loop(tls, rec):
         # 早点回收线程与 40MB 位图（以前是 600 秒，孤儿会话会把内存吃光导致抓屏失败）
         tls.settimeout(20)
         wake = rec.setdefault("wake", threading.Event())
+        ack_ev = rec.setdefault("ack_ev", threading.Event())
+        use_ack = bool(rec.get("use_ack"))
+        sent_seq = 0
+        max_inflight = 2           # 在途帧窗口：满管线同时把排队延迟锁死在 1~2 帧内
         grab = _Grabber()
         mons = rec.get("mons") or _monitors_or_default()
         if not mons:                              # 理论上不会发生，防御性兜底
@@ -3554,7 +3585,15 @@ def desktop_stream_loop(tls, rec):
             if triggered:
                 active_until = hot_until = time.perf_counter() + 0.15
                 # 稍等系统把注入的事件派发出去（抓屏本身会等到下一次桌面合成）
-                _hsleep(0.002)
+                _hsleep(0.001)
+            if use_ack and sent_seq - rec.get("acked_seq", 0) >= max_inflight:
+                # 在途帧已达窗口上限：等控制端消费完再抓新屏，防止 TCP/Wi-Fi 积压旧帧
+                t_w = time.perf_counter()
+                while sent_seq - rec.get("acked_seq", 0) >= max_inflight:
+                    if rec.get("input_closed") or time.perf_counter() - t_w > 0.35:
+                        break
+                    ack_ev.wait(0.03)
+                    ack_ev.clear()
             mons = rec.get("mons") or mons                 # 可能被 mon 操作替换
             want_idx = max(0, min(int(rec.get("mon") or 0), len(mons) - 1))
             mon_changed = want_idx != mon_idx
@@ -3682,14 +3721,17 @@ def desktop_stream_loop(tls, rec):
             raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
             t_ext = time.perf_counter() - t0
             nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
+            sent_seq += 1
+            rec["sent_seq"] = sent_seq
             t_proc = time.perf_counter() - t0
             t_enc = t_proc - t_send               # 编码耗时（不含网络发送）
             rec["stat"] = {"ms": t_proc * 1000, "enc": t_enc * 1000,
                            "send": t_send * 1000, "scale": scale,
                            "rects": len(rects), "bytes": nbytes}
-            # 链路是否跟不上：一帧的发送比帧周期还长，说明数据在 TCP 里积压，
+            # 链路是否跟不上：一帧的发送比帧周期还长，或在途帧达到窗口上限，说明对端/链路来不及消化，
             # 这时再按帧率上限猛灌只会让"输入→画面"延迟越堆越高（实测 p90 312ms）。
-            link_behind = t_send > budget
+            inflight = (sent_seq - rec.get("acked_seq", 0)) if use_ack else 0
+            link_behind = (t_send > budget) or (inflight >= max_inflight)
             rec["link_behind"] = link_behind
             if _DEBUG_DT:
                 print("[DT]     发帧 rects=%d %.0fKB 合计=%.1fms scale=%d (抓屏 %.1f 差分 %.1f 提取 %.1f 发送 %.1f)"
@@ -3761,10 +3803,17 @@ def desktop_input_loop(tls, rec):
     try:
         tls.settimeout(1800)
         wake = rec.setdefault("wake", threading.Event())
+        ack_ev = rec.setdefault("ack_ev", threading.Event())
         down = set()                      # 远端仍处于按下状态的按键，失焦时统一释放
         while True:
             m = recv_msg(tls)
             op = m.get("op")
+            if op == "ack":
+                seq = int(m.get("seq") or 0)
+                if seq > rec.get("acked_seq", 0):
+                    rec["acked_seq"] = seq
+                    ack_ev.set()
+                continue
             if op == "bye":
                 send_msg(tls, {"ok": True})
                 return
@@ -3860,6 +3909,12 @@ def desktop_input_loop(tls, rec):
     except (ConnectionError, ssl.SSLError, socket.timeout, OSError, ValueError):
         pass
     finally:
+        rec["input_closed"] = True
+        try:
+            rec.get("ack_ev") and rec["ack_ev"].set()
+            rec.get("wake") and rec["wake"].set()
+        except Exception:
+            pass
         try:
             tls.close()
         except Exception:
@@ -4028,6 +4083,22 @@ class Cli:
         if r.get("cwd"):
             self.cwd_srv = r["cwd"]
         return r
+
+    def ping_ms(self):
+        """测一次控制通道往返延迟（ms）。兼容老版服务端（无 op_ping 时自动回退 pwd）。"""
+        op = getattr(self, "_ping_op", "ping")
+        t0 = time.perf_counter()
+        try:
+            with self.ctl_lock:
+                send_msg(self.tls, {"op": op})
+                r = recv_msg(self.tls)
+        except Exception:
+            return None
+        ms = (time.perf_counter() - t0) * 1000.0
+        if not r.get("ok") and op == "ping":
+            self._ping_op = "pwd"
+            return self.ping_ms()
+        return ms if r.get("ok") else None
 
     def reopen(self):
         """断线重连（复用原密码与指纹信任）。"""
@@ -5004,15 +5075,19 @@ class DesktopSession:
     INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
-        r = cli.call("desktop_begin", quality=quality)
+        r = cli.call("desktop_begin", quality=quality, ack=True)
         self.cli = cli
         self.token = r["token"]
         self.quality = r.get("quality") or quality
         self.monitors = r.get("monitors") or []      # [{x,y,w,h,primary}]
         self.mon = 0
+        self._use_ack = bool(r.get("ack"))
+        self._recv_seq = 0
         self.s_in = cli._data_conn()
+        _tune_desktop_sock(self.s_in)
         send_msg(self.s_in, {"token": self.token, "mode": "desktop_input"})
         self.s_view = cli._data_conn()
+        _tune_desktop_sock(self.s_view)
         send_msg(self.s_view, {"token": self.token, "mode": "desktop_stream"})
         self.s_view.settimeout(600)
         self.lock = threading.Lock()
@@ -5032,6 +5107,10 @@ class DesktopSession:
         self._self_close = False      # True = 本端主动关的，别再报"对端关闭"
         self._pend_in = 0.0              # 最早一笔尚未得到画面确认的输入时刻
         self._lat = None                 # 最近一次测得的输入→画面延迟（ms）
+        self.rtt_ms = None               # 实时网络 RTT（ms，ping 探测）
+        self.jitter_ms = 0.0             # RTT 抖动（ms）
+        self.rtt_fail = 0                # 连续探测失败次数
+        self._stop_ev = threading.Event()
         self._q = queue.Queue()
         self._alive = True
         self.input({"op": "clipsync", "on": bool(clip_sync)})
@@ -5039,6 +5118,8 @@ class DesktopSession:
         self.thread.start()
         self.sender = threading.Thread(target=self._sender, daemon=True)
         self.sender.start()
+        self.pinger = threading.Thread(target=self._pinger, daemon=True)
+        self.pinger.start()
 
     # ---- 后台：收包 + 解码 ----
     def _recv_packet(self):
@@ -5133,6 +5214,9 @@ class DesktopSession:
             self.gen += 1
             self.frames += 1
             self.bytes_in += wire
+        if self._use_ack:
+            self._recv_seq += 1
+            self._q.put({"op": "ack", "seq": self._recv_seq})
         p = self._pend_in                 # 这帧就是那笔输入带来的画面更新
         if p:
             self._pend_in = 0.0
@@ -5164,24 +5248,37 @@ class DesktopSession:
                     return
                 continue
             batch = [first]
-            _hsleep(0.002)                      # 合并窗口：攒 2ms 内的鼠标移动（普通 sleep 实际会等 15ms）
+            # 立即取空队列里已积压的事件（不再无条件睡 2ms，按键/点击/ACK 零等待发出）
             while True:
                 try:
                     batch.append(self._q.get_nowait())
                 except queue.Empty:
                     break
             out = []
+            last_ack = None
             i = 0
             while i < len(batch):
                 m = batch[i]
-                if m.get("op") == "mm":
+                op = m.get("op")
+                if op == "ack":
+                    last_ack = m             # 多条 ACK 只留最新序号
+                    i += 1
+                    continue
+                if op == "mm":
+                    # 连续绝对移动只留最新位置；中间的 ACK 跳过（最后统一补发最新序号）
+                    last = m
                     j = i + 1
-                    while j < len(batch) and batch[j].get("op") == "mm":
+                    while j < len(batch):
+                        nop = batch[j].get("op")
+                        if nop == "mm":
+                            last = batch[j]
+                        elif nop != "ack":
+                            break
                         j += 1
-                    out.append(batch[j - 1])      # 连续绝对移动只留最新位置
+                    out.append(last)
                     i = j
                     continue
-                if m.get("op") == "mr":
+                if op == "mr":
                     dx = int(m.get("dx") or 0)
                     dy = int(m.get("dy") or 0)
                     j = i + 1
@@ -5195,12 +5292,31 @@ class DesktopSession:
                     continue
                 out.append(m)
                 i += 1
+            if last_ack is not None:
+                out.append(last_ack)
             try:
-                for m in out:
-                    send_msg(self.s_in, m)
+                # 合并成一次 sendall：减少 TLS 记录头与 TCP 分片开销
+                blob = b"".join([_pack_msg(m) for m in out])
+                self.s_in.sendall(blob)
             except (ConnectionError, ssl.SSLError, socket.timeout, OSError) as e:
                 self.err = self.err or str(e)
                 self.closed = True
+                return
+
+    def _pinger(self):
+        """每秒测一次控制通道 RTT，供右上角延迟与网络质量 HUD 展示。"""
+        prev = None
+        while self._alive and not self.closed:
+            ms = self.cli.ping_ms()
+            if ms is not None:
+                self.rtt_fail = 0
+                if prev is not None:
+                    self.jitter_ms = self.jitter_ms * 0.6 + abs(ms - prev) * 0.4
+                prev = ms
+                self.rtt_ms = ms
+            else:
+                self.rtt_fail += 1
+            if self._stop_ev.wait(1.0):
                 return
 
     def set_quality(self, q):
@@ -5235,6 +5351,7 @@ class DesktopSession:
     def close(self):
         self._self_close = True
         self._alive = False
+        self._stop_ev.set()
         try:
             send_msg(self.s_in, {"op": "bye"})
         except Exception:
@@ -6274,6 +6391,23 @@ if os.name == "nt":
                                      _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
                                      _ct.c_void_p, _ct.c_void_p, _wt.UINT, _wt.DWORD]
     _gdi32.DeleteObject.argtypes = [_ct.c_void_p]
+    try:
+        _msimg32 = _ct.windll.msimg32
+        _msimg32.AlphaBlend.restype = _wt.BOOL
+        _msimg32.AlphaBlend.argtypes = [
+            _wt.HDC, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+            _wt.HDC, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _wt.DWORD]
+    except Exception:
+        _msimg32 = None
+    _gdi32.CreateFontW.restype = _ct.c_void_p
+    _gdi32.CreateFontW.argtypes = [
+        _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+        _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.DWORD,
+        _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.LPCWSTR]
+    _gdi32.SetBkMode.argtypes = [_wt.HDC, _ct.c_int]
+    _gdi32.SetTextColor.argtypes = [_wt.HDC, _wt.DWORD]
+    _gdi32.GetTextExtentPoint32W.argtypes = [_wt.HDC, _wt.LPCWSTR, _ct.c_int, _ct.POINTER(_wt.SIZE)]
+    _user32.DrawTextW.argtypes = [_wt.HDC, _wt.LPCWSTR, _ct.c_int, _ct.POINTER(_wt.RECT), _wt.UINT]
     _GDI_CLASS = "RatDeskRemoteView"
 
     # 光标形状 → 系统光标 ID
@@ -6324,7 +6458,8 @@ if os.name == "nt":
         def __init__(self, hwnd_parent):
             self.hwnd = None
             self.hdc = None
-            self.buf = None                 # bytes，BGRX
+            self.buf = None                 # bytes/bytearray 标志（像素直接拷入 DIB，不再多留一份 16MB 副本）
+            self.has_frame = False
             self.src_w = self.src_h = 0
             self.view_w = self.view_h = 1
             self.dest = (0, 0, 1, 1)        # 画面在客户区里的位置（保持比例居中）
@@ -6332,6 +6467,9 @@ if os.name == "nt":
             self.host = None                # DesktopFrame，用于回调尺寸变化
             self.dib = (None, None, None, 0)   # 承载当前帧的 DIB：(内存DC, 位图, 像素地址, 字节数)
             self.bmi = None
+            self._hud = None                # (lat_txt, sub_txt, bars, rgb)
+            self._hud_bg = (None, None, 0, 0)  # (md, hdib, w, h) 预渲染半透明圆角胶囊
+            self._hud_font = (None, 0)      # (hfont, height)
             _ensure_view_class()
             # WS_EX_TRANSPARENT(0x20)：子窗口只负责"显示"，把鼠标命中测试交给父窗口，
             # 这样 Tk 的 <Motion>/<Button> 绑定才能收到事件并转发到远端。
@@ -6393,14 +6531,176 @@ if os.name == "nt":
             dw, dh = max(1, int(self.src_w * s)), max(1, int(self.src_h * s))
             self.dest = ((self.view_w - dw) // 2, (self.view_h - dh) // 2, dw, dh)
 
-        def set_frame(self, buf, w, h):
-            """换上新的一帧（整帧 BGRX）。"""
+        def upload_frame(self, buf, w, h):
+            """零中间副本把帧像素直接拷进 DIB（在 ds.lock 内调用，释放锁后再 paint）。"""
             new_size = (w, h) != (self.src_w, self.src_h) or self.dib[2] is None
             if new_size:
                 self._make_dib(w, h)
-            self.buf, self.src_w, self.src_h = buf, w, h
+            self.src_w, self.src_h = w, h
+            n = min(len(buf), self.dib[3])
+            if isinstance(buf, bytearray):
+                src = (_ct.c_char * n).from_buffer(buf)
+                _ct.memmove(self.dib[2], src, n)
+            else:
+                _ct.memmove(self.dib[2], buf, n)
+            self.has_frame = True
             self._recalc_dest()
+            return new_size
+
+        def set_frame(self, buf, w, h):
+            """换上新的一帧（整帧 BGRX）。"""
+            new_size = self.upload_frame(buf, w, h)
             self.paint(clear=new_size)            # 换分辨率才清屏，常规出帧不清
+
+        def set_hud(self, lat_txt, sub_txt, bars, rgb):
+            """更新右上角实时延迟与网络质量 HUD（仅变化时重绘）。"""
+            cur = (lat_txt, sub_txt, bars, rgb)
+            if cur == self._hud:
+                return
+            self._hud = cur
+            if self.hwnd:
+                self.paint(clear=False)
+
+        def _ensure_hud_bg(self, w, h):
+            """预渲染一张极小的 32 位预乘 Alpha 圆角胶囊背景（仅尺寸变化时重建）。"""
+            if self._hud_bg[0] and self._hud_bg[2] == w and self._hud_bg[3] == h:
+                return self._hud_bg[0]
+            if self._hud_bg[1]:
+                try:
+                    _gdi32.DeleteObject(self._hud_bg[1])
+                    _gdi32.DeleteDC(self._hud_bg[0])
+                except Exception:
+                    pass
+                self._hud_bg = (None, None, 0, 0)
+            hdc = _user32.GetDC(None)
+            md = _gdi32.CreateCompatibleDC(hdc)
+            bmi = _BMIH()
+            bmi.biSize = _ct.sizeof(_BMIH)
+            bmi.biWidth, bmi.biHeight = w, -h
+            bmi.biPlanes, bmi.biBitCount = 1, 32
+            bits = _ct.c_void_p()
+            hdib = _gdi32.CreateDIBSection(hdc, _ct.byref(bmi), 0, _ct.byref(bits), None, 0)
+            _user32.ReleaseDC(None, hdc)
+            if not hdib or not bits.value:
+                if hdib:
+                    _gdi32.DeleteObject(hdib)
+                _gdi32.DeleteDC(md)
+                return None
+            _gdi32.SelectObject(md, hdib)
+            rad = min(h // 2, max(6, h // 3))
+            # 预乘 BGRA：深蓝黑半透明底 (#0F1420 @ 72%) + 1px 淡边框 (#475569 @ 78%)
+            buf = bytearray(w * h * 4)
+            ba, bb, bg, br = 184, 32 * 184 // 255, 20 * 184 // 255, 15 * 184 // 255
+            ea, eb, eg, er = 200, 105 * 200 // 255, 85 * 200 // 255, 71 * 200 // 255
+            r_out = rad - 0.5
+            r_in = max(0.0, r_out - 1.0)
+            r_out2, r_in2 = r_out * r_out, r_in * r_in
+            for yy in range(h):
+                dy = 0.0
+                if yy < rad:
+                    dy = rad - 0.5 - yy
+                elif yy >= h - rad:
+                    dy = yy - (h - rad - 0.5)
+                row = yy * w * 4
+                for xx in range(w):
+                    dx = 0.0
+                    if xx < rad:
+                        dx = rad - 0.5 - xx
+                    elif xx >= w - rad:
+                        dx = xx - (w - rad - 0.5)
+                    if dx > 0.0 and dy > 0.0:
+                        d2 = dx * dx + dy * dy
+                        if d2 > r_out2:
+                            continue
+                        border = d2 >= r_in2
+                    else:
+                        border = (xx == 0 or xx == w - 1 or yy == 0 or yy == h - 1)
+                    o = row + xx * 4
+                    if border:
+                        buf[o], buf[o + 1], buf[o + 2], buf[o + 3] = eb, eg, er, ea
+                    else:
+                        buf[o], buf[o + 1], buf[o + 2], buf[o + 3] = bb, bg, br, ba
+            src = (_ct.c_char * len(buf)).from_buffer(buf)
+            _ct.memmove(bits.value, src, len(buf))
+            self._hud_bg = (md, hdib, w, h)
+            return md
+
+        def _ensure_hud_font(self, fh):
+            if self._hud_font[0] and self._hud_font[1] == fh:
+                return self._hud_font[0]
+            if self._hud_font[0]:
+                try:
+                    _gdi32.DeleteObject(self._hud_font[0])
+                except Exception:
+                    pass
+            hf = _gdi32.CreateFontW(-fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            self._hud_font = (hf, fh)
+            return hf
+
+        def _draw_hud(self, hdc):
+            """在右上角绘制紧凑半透明延迟与网络质量胶囊（按窗口大小自适应，鼠标穿透）。"""
+            hud = self._hud
+            if not hud or self.view_w < 160 or self.view_h < 90:
+                return
+            lat_txt, sub_txt, bars, rgb = hud
+            sc = max(0.75, min(1.25, min(self.view_w, self.view_h) / 960.0))
+            fh = max(11, int(round(13 * sc)))
+            ph = max(20, int(round(24 * sc)))
+            px = max(7, int(round(9 * sc)))
+            gap = max(5, int(round(6 * sc)))
+            margin = max(8, int(round(10 * sc)))
+            bw = max(2, int(round(2.5 * sc)))
+            bgap = max(2, int(round(2 * sc)))
+            bars_w = 4 * bw + 3 * bgap
+            hf = self._ensure_hud_font(fh)
+            old_f = _gdi32.SelectObject(hdc, hf) if hf else None
+            try:
+                sz1, sz2 = _wt.SIZE(), _wt.SIZE()
+                _gdi32.GetTextExtentPoint32W(hdc, lat_txt, len(lat_txt), _ct.byref(sz1))
+                if sub_txt:
+                    _gdi32.GetTextExtentPoint32W(hdc, sub_txt, len(sub_txt), _ct.byref(sz2))
+                pw = px + bars_w + gap + sz1.cx + sz2.cx + px
+                x0 = max(4, self.view_w - pw - margin)
+                y0 = margin
+                bg_md = self._ensure_hud_bg(pw, ph)
+                if bg_md and _msimg32 is not None:
+                    # AC_SRC_OVER(0) | (0<<8) | (255<<16) | (AC_SRC_ALPHA(1)<<24)
+                    _msimg32.AlphaBlend(hdc, x0, y0, pw, ph, bg_md, 0, 0, pw, ph, 0x01FF0000)
+                else:
+                    hbr = _gdi32.CreateSolidBrush(0x0020140F)
+                    rc = _wt.RECT(x0, y0, x0 + pw, y0 + ph)
+                    _user32.FillRect(hdc, _ct.byref(rc), hbr)
+                    _gdi32.DeleteObject(hbr)
+                # 4 格递增信号柱
+                c_on = (rgb[2] << 16) | (rgb[1] << 8) | rgb[0]
+                c_off = 0x00695547
+                br_on = _gdi32.CreateSolidBrush(c_on)
+                br_off = _gdi32.CreateSolidBrush(c_off)
+                max_bh = max(8, int(round(11 * sc)))
+                by_bot = y0 + (ph + max_bh) // 2
+                bx = x0 + px
+                try:
+                    for i in range(4):
+                        bh = max(3, int(round(max_bh * (0.36 + 0.213 * i))))
+                        rc = _wt.RECT(bx, by_bot - bh, bx + bw, by_bot)
+                        _user32.FillRect(hdc, _ct.byref(rc), br_on if i < bars else br_off)
+                        bx += bw + bgap
+                finally:
+                    _gdi32.DeleteObject(br_on)
+                    _gdi32.DeleteObject(br_off)
+                # 延迟数字（分级着色）+ 帧率（浅灰）
+                _gdi32.SetBkMode(hdc, 1)
+                tx = x0 + px + bars_w + gap
+                _gdi32.SetTextColor(hdc, c_on)
+                rc1 = _wt.RECT(tx, y0, tx + sz1.cx + 2, y0 + ph)
+                _user32.DrawTextW(hdc, lat_txt, len(lat_txt), _ct.byref(rc1), 0x24)   # SINGLELINE | VCENTER
+                if sub_txt:
+                    _gdi32.SetTextColor(hdc, 0x00E1D5CB)
+                    rc2 = _wt.RECT(tx + sz1.cx, y0, x0 + pw - px + 2, y0 + ph)
+                    _user32.DrawTextW(hdc, sub_txt, len(sub_txt), _ct.byref(rc2), 0x24)
+            finally:
+                if old_f:
+                    _gdi32.SelectObject(hdc, old_f)
 
         def _make_dib(self, w, h):
             """预分配一块 DIB 用来承载当前帧：避免每帧新建 8MB 缓冲。"""
@@ -6442,9 +6742,7 @@ if os.name == "nt":
                 hdc = _user32.GetDC(self.hwnd)
                 if not hdc:
                     return
-                if self.buf and self.dib[2]:
-                    # 帧像素拷进 DIB 一次，缩放由显卡/GDI 完成
-                    _ct.memmove(self.dib[2], self.buf, min(len(self.buf), self.dib[3]))
+                if self.has_frame and self.dib[2]:
                     _gdi32.SetStretchBltMode(hdc, 4)      # HALFTONE：缩小显示时平滑，不糊
                     r = _gdi32.StretchDIBits(hdc, x, y, w, h, 0, 0, self.src_w, self.src_h,
                                              _ct.c_void_p(self.dib[2]), _ct.byref(self.bmi), 0,
@@ -6458,6 +6756,7 @@ if os.name == "nt":
                           file=sys.stderr, flush=True)
                 if clear:
                     self._clear_outside(hdc)
+                self._draw_hud(hdc)
             finally:
                 if hdc:
                     _user32.ReleaseDC(self.hwnd, hdc)
@@ -6468,7 +6767,7 @@ if os.name == "nt":
             r = _wt.RECT()
             _user32.GetClientRect(self.hwnd, _ct.byref(r))
             x, y, w, h = self.dest
-            if not (self.buf and self.dib[2]):
+            if not (self.has_frame and self.dib[2]):
                 x = y = w = h = 0
             parts = ((0, 0, r.right, y),
                      (0, y + h, r.right, r.bottom - (y + h)),
@@ -6543,6 +6842,19 @@ if os.name == "nt":
             return _user32.DefWindowProcW(hwnd, msg, wp, lp)
 
         def close(self):
+            if self._hud_bg[1]:
+                try:
+                    _gdi32.DeleteObject(self._hud_bg[1])
+                    _gdi32.DeleteDC(self._hud_bg[0])
+                except Exception:
+                    pass
+                self._hud_bg = (None, None, 0, 0)
+            if self._hud_font[0]:
+                try:
+                    _gdi32.DeleteObject(self._hud_font[0])
+                except Exception:
+                    pass
+                self._hud_font = (None, 0)
             if self.dib[1]:
                 try:
                     _gdi32.DeleteObject(self.dib[1])
@@ -6706,15 +7018,28 @@ elif _X11_OK:
             dw, dh = max(1, int(self.src_w * s)), max(1, int(self.src_h * s))
             self.dest = ((self.view_w - dw) // 2, (self.view_h - dh) // 2, dw, dh)
 
-        def set_frame(self, buf, w, h):
-            """换上新的一帧（整帧 BGRX）。"""
-            if (w, h) != (self.src_w, self.src_h) or self._img is None:
+        def upload_frame(self, buf, w, h):
+            new_size = (w, h) != (self.src_w, self.src_h) or self._img is None
+            if new_size:
                 self._make_frame(w, h)
                 self.src_w, self.src_h = w, h
-            self.buf = buf
-            _ct.memmove(self._img.contents.data, buf, min(len(buf), w * h * 4))
+            self.buf = True
+            n = min(len(buf), w * h * 4)
+            if isinstance(buf, bytearray):
+                src = (_ct.c_char * n).from_buffer(buf)
+                _ct.memmove(self._img.contents.data, src, n)
+            else:
+                _ct.memmove(self._img.contents.data, buf, n)
             self._recalc_dest()
+            return new_size
+
+        def set_frame(self, buf, w, h):
+            """换上新的一帧（整帧 BGRX）。"""
+            self.upload_frame(buf, w, h)
             self.paint()
+
+        def set_hud(self, lat_txt, sub_txt, bars, rgb):
+            pass
 
         def paint(self):
             if not self._img or self.buf is None:
@@ -8189,8 +8514,28 @@ def gui_main():
                 if is_current():
                     self.root.after(5, present)
 
-            # 状态栏 1 秒刷新一次：分辨率/帧率/带宽/延迟
-            stat = {"t": time.perf_counter(), "f": 0, "b": 0}
+            # 状态栏与右上角 HUD 每 1 秒刷新一次：分辨率/帧率/带宽/延迟/网络质量
+            stat = {"t": time.perf_counter(), "f": 0, "b": 0, "fps": 0}
+
+            def net_quality(rtt, jitter, fail):
+                if fail >= 2:
+                    return 1, (239, 68, 68), "超时"
+                if rtt is None:
+                    return 0, (148, 163, 184), "--"
+                if rtt < 25 and jitter < 15:
+                    return 4, (34, 197, 94), "极佳"
+                if rtt < 60:
+                    return 3, (132, 204, 22), "良好"
+                if rtt < 120:
+                    return 2, (245, 158, 11), "一般"
+                return 1, (239, 68, 68), "较差"
+
+            # Linux/X11 没有 Win32 GDI HUD 时用轻量 Tk 胶囊显示在右上角
+            tk_hud = None
+            if not _DESKTOP_OK:
+                tk_hud = tk.Label(holder, text="连接中…", bg="#0f1420", fg="#94a3b8",
+                                  font=(MONO, 9, "bold"), padx=8, pady=2, bd=1, relief="solid")
+                tk_hud.place(relx=1.0, x=-10, y=10, anchor="ne")
 
             def status_loop():
                 if not is_current():
@@ -8198,18 +8543,40 @@ def gui_main():
                 if ds.closed or not (self.dwin and self.dwin.winfo_exists()):
                     return
                 now = time.perf_counter()
-                if now - stat["t"] >= 1.0:
+                if now - stat["t"] >= 0.8:
                     dt = now - stat["t"]
+                    fps = int(round((ds.frames - stat["f"]) / dt))
+                    stat["fps"] = fps
                     hist = sorted(state.get("lat_hist") or [])
-                    lat_txt = ("%.0fms" % hist[len(hist) // 2]) if hist else "--"
+                    rtt = ds.rtt_ms
+                    bars, rgb, qname = net_quality(rtt, ds.jitter_ms, ds.rtt_fail)
+                    if ds.rtt_fail >= 2:
+                        lat_txt = "超时"
+                    elif rtt is not None:
+                        lat_txt = "%dms" % max(1, int(round(rtt)))
+                    elif hist:
+                        lat_txt = "%.0fms" % hist[len(hist) // 2]
+                    else:
+                        lat_txt = "--"
+                    sub_txt = " · %s" % qname if ds.paused else (" · %s · %dfps" % (qname, fps))
+                    try:
+                        view.set_hud(lat_txt, sub_txt, bars, rgb)
+                    except Exception:
+                        pass
+                    if tk_hud is not None:
+                        try:
+                            hx = "#%02x%02x%02x" % rgb
+                            tk_hud.configure(text="%s%s" % (lat_txt, sub_txt), fg=hx)
+                        except Exception:
+                            pass
                     if ds.paused:
                         v_stat.set("已暂停：%s（解锁后自动恢复）" % (ds.paused[1] or ds.paused[0]))
                     else:
-                        v_stat.set("%dx%d  %d帧/s  %s/s  延迟 %s"
+                        v_stat.set("%dx%d  %d帧/s  %s/s  RTT %s(%s)"
                                    % (ds.w * ds.scale, ds.h * ds.scale,
-                                      (ds.frames - stat["f"]) / dt,
+                                      fps,
                                       human_size((ds.bytes_in - stat["b"]) / dt),
-                                      lat_txt))
+                                      lat_txt, qname))
                     stat["t"], stat["f"], stat["b"] = now, ds.frames, ds.bytes_in
                     holder.focus_set()
                 self.root.after(200, status_loop)
@@ -8233,6 +8600,7 @@ def gui_main():
                 state.setdefault("lat_hist", []).append(lat)
                 if len(state["lat_hist"]) > 60:
                     del state["lat_hist"][:-60]
+            new_size = False
             with ds.lock:
                 if not ds.gen:
                     return
@@ -8245,9 +8613,10 @@ def gui_main():
                     # 尺寸/缩放变了（auto 升降档）：记录下来，画质突变的排查全靠它
                     _vlog("画面尺寸 %dx%d → %dx%d (scale=%d)"
                           % (state["size"][0], state["size"][1], w, h, ds.scale))
-                # 缩放后的整帧 blit 只要 8ms 左右，比逐块拼图更简单也更快
-                view.set_frame(bytes(ds.buf), w, h)
+                # 零中间副本直拷进 DIB 后即放锁，让后台解码线程与 GDI 贴图并行
+                new_size = view.upload_frame(ds.buf, w, h)
                 state["gen"], state["size"] = gen, (w, h)
+            view.paint(clear=new_size) if _DESKTOP_OK else view.paint()
             # 光标形状：跟随远端（在 Tk 宿主上设置；画面控件对鼠标透明，自己收不到 WM_SETCURSOR）
             if state.get("cursor") != ds.cursor_shape:
                 state["cursor"] = ds.cursor_shape

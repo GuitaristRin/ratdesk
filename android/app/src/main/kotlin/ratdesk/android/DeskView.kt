@@ -298,11 +298,19 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     }
 
     private val cursorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-        color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2f
+        color = Color.WHITE; style = Paint.Style.STROKE; strokeWidth = 2.5f
     }
     private val cursorFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = Color.BLACK; style = Paint.Style.FILL
     }
+    private val blackPaint = Paint().apply {
+        color = Color.BLACK; style = Paint.Style.FILL
+    }
+    private val drawMatrix = Matrix()
+    private val cursorPath = Path()
+    private val magClipPath = Path()
+    private val magDstRect = RectF()
+    private val magSrcRect = Rect()
     private val magPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         color = 0xE610151F.toInt(); style = Paint.Style.FILL
     }
@@ -314,30 +322,53 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     private fun drawOne(holder: SurfaceHolder) {
         val canvas = holder.lockCanvas() ?: return
         try {
-            canvas.drawColor(Color.BLACK)
-            val s = snap ?: return
-            if (s.w <= 0 || s.h <= 0 || s.pixels.size < s.w * s.h) return
+            val s = snap
+            if (s == null || s.w <= 0 || s.h <= 0 || s.pixels.size < s.w * s.h) {
+                canvas.drawColor(Color.BLACK)
+                return
+            }
             val newFrame = s.gen != lastDrawnGen
+            var forceFull = false
             if (bitmap == null || bitmapW != s.w || bitmapH != s.h) {
                 bitmap = Bitmap.createBitmap(s.w, s.h, Bitmap.Config.ARGB_8888)
                 bitmapW = s.w
                 bitmapH = s.h
+                forceFull = true
                 fitToScreen()
                 if (mode == Mode.MOUSE) initCursor()
             }
-            if (newFrame) {
-                // 持 frameLock 拷贝：和 reader 的写入互斥，避免一帧里混进新旧两块内容
-                session?.withFrameLock {
-                    bitmap!!.setPixels(s.pixels, 0, s.w, 0, 0, s.w, s.h)
-                } ?: bitmap!!.setPixels(s.pixels, 0, s.w, 0, 0, s.w, s.h)
+            if (newFrame || forceFull) {
+                // 只上传自上次渲染以来变化过的脏区矩形（光标移动/打字等只需传 <2% 像素）
+                val bmp = bitmap!!
+                val sess = session
+                if (sess != null) {
+                    sess.consumeDirtyPixels(forceFull) { px, w, _, x0, y0, rw, rh ->
+                        if (w == bmp.width && y0 + rh <= bmp.height) {
+                            bmp.setPixels(px, y0 * w + x0, w, x0, y0, rw, rh)
+                        }
+                    }
+                } else {
+                    bmp.setPixels(s.pixels, 0, s.w, 0, 0, s.w, s.h)
+                }
                 lastDrawnGen = s.gen
             }
-            val m = Matrix()
-            m.postScale(baseScale * zoom, baseScale * zoom)
-            m.postTranslate(panX, panY)
-            canvas.drawBitmap(bitmap!!, m, paint)
-
             val sc = baseScale * zoom
+            val dstL = panX
+            val dstT = panY
+            val dstR = panX + s.w * sc
+            val dstB = panY + s.h * sc
+            // 只清画面之外的黑边，不再整屏擦黑后再画图（省带宽且无闪烁）
+            if (dstT > 0f) canvas.drawRect(0f, 0f, viewW.toFloat(), dstT, blackPaint)
+            if (dstB < viewH) canvas.drawRect(0f, dstB, viewW.toFloat(), viewH.toFloat(), blackPaint)
+            if (dstL > 0f) canvas.drawRect(0f, maxOf(0f, dstT), dstL, minOf(viewH.toFloat(), dstB), blackPaint)
+            if (dstR < viewW) canvas.drawRect(dstR, maxOf(0f, dstT), viewW.toFloat(), minOf(viewH.toFloat(), dstB), blackPaint)
+
+            drawMatrix.reset()
+            drawMatrix.postScale(sc, sc)
+            drawMatrix.postTranslate(panX, panY)
+            canvas.drawBitmap(bitmap!!, drawMatrix, paint)
+
+            // ---- 虚拟光标 + 放大镜 ----
             if (pointerCaptured) {
                 // 指针捕获模式：Android 隐藏了本地系统光标；若远端光标可见（桌面/菜单）就按远端坐标画，
                 // 3D 游戏隐藏光标时自动不画。
@@ -358,18 +389,17 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
 
     /** 画一个经典箭头光标（黑边白身，任何背景上都看得清）。 */
     private fun drawCursor(canvas: Canvas, x: Float, y: Float) {
-        val p = Path()
-        p.moveTo(x, y)
-        p.lineTo(x, y + 34f)
-        p.lineTo(x + 9f, y + 26f)
-        p.lineTo(x + 15f, y + 38f)
-        p.lineTo(x + 21f, y + 35f)
-        p.lineTo(x + 15f, y + 23f)
-        p.lineTo(x + 26f, y + 23f)
-        p.close()
-        canvas.drawPath(p, cursorFill)
-        val outline = Paint(cursorPaint).apply { strokeWidth = 2.5f }
-        canvas.drawPath(p, outline)
+        cursorPath.rewind()
+        cursorPath.moveTo(x, y)
+        cursorPath.lineTo(x, y + 34f)
+        cursorPath.lineTo(x + 9f, y + 26f)
+        cursorPath.lineTo(x + 15f, y + 38f)
+        cursorPath.lineTo(x + 21f, y + 35f)
+        cursorPath.lineTo(x + 15f, y + 23f)
+        cursorPath.lineTo(x + 26f, y + 23f)
+        cursorPath.close()
+        canvas.drawPath(cursorPath, cursorFill)
+        canvas.drawPath(cursorPath, cursorPaint)
     }
 
     private val magSize = 200f
@@ -384,32 +414,29 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
         // 放大镜放在光标右上方，不挡手；贴边时自动收进屏幕
         val left = (cx + 36f).coerceIn(0f, (viewW - magSize).coerceAtLeast(0f))
         val top = (cy - magSize - 36f).coerceIn(0f, (viewH - magSize).coerceAtLeast(0f))
-        val dst = RectF(left, top, left + magSize, top + magSize)
+        magDstRect.set(left, top, left + magSize, top + magSize)
 
         // 取样区：以光标所在帧坐标为中心，半径 = 放大镜半径 / 放大倍数（帧空间）
         val halfW = (magSize / magZoom / 2f).toInt().coerceAtLeast(1)
         val halfH = (magSize / magZoom / 2f).toInt().coerceAtLeast(1)
         val fcx = curFx.toInt().coerceIn(0, s.w - 1)
         val fcy = curFy.toInt().coerceIn(0, s.h - 1)
-        val src = Rect(
-            (fcx - halfW).coerceIn(0, (s.w - 2 * halfW).coerceAtLeast(0)),
-            (fcy - halfH).coerceIn(0, (s.h - 2 * halfH).coerceAtLeast(0)),
-            0, 0
-        )
-        src.right = (src.left + 2 * halfW).coerceAtMost(s.w)
-        src.bottom = (src.top + 2 * halfH).coerceAtMost(s.h)
+        val sl = (fcx - halfW).coerceIn(0, (s.w - 2 * halfW).coerceAtLeast(0))
+        val st = (fcy - halfH).coerceIn(0, (s.h - 2 * halfH).coerceAtLeast(0))
+        magSrcRect.set(sl, st, (sl + 2 * halfW).coerceAtMost(s.w), (st + 2 * halfH).coerceAtMost(s.h))
 
-        canvas.drawOval(dst, magPaint)
+        canvas.drawOval(magDstRect, magPaint)
         canvas.save()
-        val clip = Path().apply { addOval(dst, Path.Direction.CW) }
-        canvas.clipPath(clip)
-        canvas.drawBitmap(bmp, src, dst, magBitmapPaint)
+        magClipPath.rewind()
+        magClipPath.addOval(magDstRect, Path.Direction.CW)
+        canvas.clipPath(magClipPath)
+        canvas.drawBitmap(bmp, magSrcRect, magDstRect, magBitmapPaint)
         canvas.restore()
-        canvas.drawOval(dst, magBorder)
+        canvas.drawOval(magDstRect, magBorder)
 
         // 十字准星：标出光标的精确落点
-        val ccx = dst.centerX()
-        val ccy = dst.centerY()
+        val ccx = magDstRect.centerX()
+        val ccy = magDstRect.centerY()
         canvas.drawLine(ccx - 16f, ccy, ccx - 5f, ccy, magCross)
         canvas.drawLine(ccx + 5f, ccy, ccx + 16f, ccy, magCross)
         canvas.drawLine(ccx, ccy - 16f, ccx, ccy - 5f, magCross)
@@ -997,7 +1024,7 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
             MotionEvent.BUTTON_FORWARD to 5,
         )
 
-        var debug = true                 // 输入链路诊断日志（真机排查用，量很小）
+        var debug = false                // 关闭高频触控日志，减少 UI 线程字符串分配与 logcat 开销
         private fun log(msg: String) {
             if (debug) android.util.Log.d(TAG, msg)
         }

@@ -32,13 +32,39 @@ object Wire {
     }
 
     fun writePacket(out: OutputStream, payload: ByteArray) {
-        val h = byteArrayOf(
-            ((payload.size ushr 24) and 0xFF).toByte(),
-            ((payload.size ushr 16) and 0xFF).toByte(),
-            ((payload.size ushr 8) and 0xFF).toByte(),
-            (payload.size and 0xFF).toByte())
-        out.write(h)
-        out.write(payload)
+        val n = payload.size
+        // 长度头与载荷合并为一次 write：避免 TCP_NODELAY 下拆成 2 个 TLS 记录与 2 个 TCP 分段
+        val buf = ByteArray(4 + n)
+        buf[0] = ((n ushr 24) and 0xFF).toByte()
+        buf[1] = ((n ushr 16) and 0xFF).toByte()
+        buf[2] = ((n ushr 8) and 0xFF).toByte()
+        buf[3] = (n and 0xFF).toByte()
+        System.arraycopy(payload, 0, buf, 4, n)
+        out.write(buf)
+        out.flush()
+    }
+
+    /** 一次写出多条消息（如 mm+md+mu+ack），合并成单个 TLS 记录降低往返与包头开销。 */
+    fun writePackets(out: OutputStream, payloads: List<ByteArray>) {
+        if (payloads.isEmpty()) return
+        if (payloads.size == 1) {
+            writePacket(out, payloads[0])
+            return
+        }
+        var total = 0
+        for (p in payloads) total += 4 + p.size
+        val buf = ByteArray(total)
+        var off = 0
+        for (p in payloads) {
+            val n = p.size
+            buf[off] = ((n ushr 24) and 0xFF).toByte()
+            buf[off + 1] = ((n ushr 16) and 0xFF).toByte()
+            buf[off + 2] = ((n ushr 8) and 0xFF).toByte()
+            buf[off + 3] = (n and 0xFF).toByte()
+            System.arraycopy(p, 0, buf, off + 4, n)
+            off += 4 + n
+        }
+        out.write(buf)
         out.flush()
     }
 

@@ -4,6 +4,8 @@ __pycache__/
 
 # 构建产物（Release 页提供编译好的 exe/APK）
 pc/dist/
+pc/build/
+*.spec
 android/.gradle/
 android/app/build/
 android/protocol/build/

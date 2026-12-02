@@ -167,13 +167,36 @@ class RatClient(
 
     private fun str(r: Resp, k: String): String? = r.obj(k)?.toString()?.trim('"')
 
-    /** 开一条新的 TLS 数据连接（复用认证），返回其读写流。 */
-    fun openDataConn(): DataConn {
+    private var pingOp = "ping"
+
+    /** 测一次控制通道往返延迟（ms）；兼容老版服务端（无 op_ping 时自动回退 pwd）。 */
+    fun pingMs(): Double? {
+        if (closed) return null
+        val t0 = System.nanoTime()
+        return try {
+            val r = ctlLock.withLock {
+                if (closed) return null
+                sendJson(buildJsonObject { put("op", pingOp) })
+                recvJson()
+            }
+            val ms = (System.nanoTime() - t0) / 1_000_000.0
+            if (!r.ok && pingOp == "ping") {
+                pingOp = "pwd"
+                pingMs()
+            } else if (r.ok) ms else null
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    /** 开一条新的 TLS 数据连接（复用认证），返回其读写流。lowLatency=true 用于桌面流/键鼠（256KB 缓冲，避免积压）。 */
+    fun openDataConn(lowLatency: Boolean = false): DataConn {
         val s = factory.createSocket() as SSLSocket
         s.tcpNoDelay = true
+        val bufSz = if (lowLatency) 256 * 1024 else 4 * 1024 * 1024
         try {
-            s.receiveBufferSize = 4 * 1024 * 1024
-            s.sendBufferSize = 4 * 1024 * 1024
+            s.receiveBufferSize = bufSz
+            s.sendBufferSize = bufSz
         } catch (_: Exception) {
         }
         s.connect(InetSocketAddress(host, port), 8000)
@@ -211,11 +234,16 @@ class RatClient(
 
     /** 一条数据连接（首条消息 {"token","mode"} 之后就是裸消息流）。 */
     class DataConn(private val sock: SSLSocket) {
-        val inp: InputStream = sock.getInputStream()
+        val inp: InputStream = java.io.BufferedInputStream(sock.getInputStream(), 65536)
         val out: OutputStream = sock.getOutputStream()
 
         fun sendJson(obj: JsonObject) {
             Wire.writePacket(out, obj.toString().toByteArray(Charsets.UTF_8))
+        }
+
+        fun sendJsonBatch(objs: List<JsonObject>) {
+            if (objs.isEmpty()) return
+            Wire.writePackets(out, objs.map { it.toString().toByteArray(Charsets.UTF_8) })
         }
 
         fun readPacket(): ByteArray = Wire.readPacket(inp)
