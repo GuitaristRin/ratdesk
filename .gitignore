@@ -19,3 +19,6 @@ local.properties
 
 # Kotlin build cache
 android/.kotlin/
+
+# Rust
+/target/
