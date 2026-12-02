@@ -1,5 +1,6 @@
 package ratdesk.android
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Canvas
@@ -9,41 +10,40 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.Rect
 import android.graphics.RectF
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.PointerIcon
 import android.view.SurfaceHolder
 import android.view.SurfaceView
-import android.view.View
 import ratdesk.protocol.DesktopSession
 
 /**
- * 远程画面视图：SurfaceView 渲染 + 平移/缩放 + 触屏手势 → 远端键鼠。
+ * 远程画面视图：SurfaceView 渲染 + 平移/缩放 + 触屏手势 + 外接键鼠/触控板/指针捕获 → 远端键鼠。
  *
- * 两种触控模式（对齐 ToDesk / UU 远程）：
+ * 三种指针输入自动协同：
+ *  1) 外接鼠标 / 触控板（蓝牙 / USB-OTG，无需切换，即插即用）
+ *     - 非锁鼠（绝对模式）：悬停移动、左/右/中/侧键(X1/X2)、垂直+水平滚轮；
+ *       自动隐藏自绘虚拟光标，改由 Android 原生硬件光标 + 远端光标形状同步显示（无双光标）。
+ *     - 锁鼠（指针捕获，Android 8.0+ requestPointerCapture）：捕获原始相对位移（含历史采样点
+ *       与亚像素小数累加），支持 FPS/3D 游戏视角、无系统边缘误触、完整侧键；桌面/菜单下按
+ *       服务端回传的远端光标位置与可见性绘制光标，3D 游戏隐藏光标时自动消失。
+ *  2) MODE_TOUCH 触控模式 —— 手指直接点画面
+ *     - 单指点/拖=左键、长按=右键、双指捏合=缩放、双指同向拖=滚轮/平移、三指点=中键
+ *  3) MODE_MOUSE 虚拟鼠标模式 —— 手指控制虚拟光标 + 放大镜 + 右侧悬浮键
  *
- *  MODE_TOUCH 触控模式 —— 手指直接点画面
- *    单指点/拖      = 左键点击 / 左键拖动
- *    单指长按       = 右键点击（震动反馈）
- *    双指捏合       = 缩放画面
- *    双指同向拖     = 画面铺满时=滚轮；放大后=平移画面
- *    三指点一下     = 中键点击
- *
- *  MODE_MOUSE 鼠标模式 —— 手指控制屏幕上的虚拟光标，不直接碰画面
- *    单指拖动       = 移动光标（相对移动，带轻微加速；光标不会瞬移，操作小按钮更准）
- *    单指轻点       = 在光标处左键单击
- *    双指捏合/拖动  = 同触控模式（缩放 / 滚轮 / 平移）
- *    光标旁有放大镜  = 看清光标下的像素，落点一目了然
- *    左侧悬浮键      = 左键（双击锁定=拖拽）、右键、滚轮模式
- *
- * 坐标全部换算成"帧空间"再发给服务端。
+ * 绝对坐标全部换算成"帧空间"再发给服务端；相对模式发 mr(dx, dy)。
  */
 class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback {
 
     interface Sink {
-        fun onMove(x: Int, y: Int)             // mm（帧空间）
-        fun onButton(btn: Int, down: Boolean)   // md/mu
-        fun onWheel(d: Int)                     // wh
+        fun onMove(x: Int, y: Int)             // mm（帧空间绝对坐标）
+        fun onRelMove(dx: Int, dy: Int)        // mr（相对位移，指针捕获用）
+        fun onButton(btn: Int, down: Boolean)  // md/mu（1左 2右 3中 4X1 5X2）
+        fun onWheel(d: Int)                    // wh（垂直滚轮，>0 向上）
+        fun onWheelH(d: Int)                   // whh（水平滚轮，>0 向右）
     }
 
     enum class Mode { TOUCH, MOUSE }
@@ -86,16 +86,43 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     private var curFy = 0f
     private var cursorInit = false
     private var showMagnifier = false
-    private var magFx = 0f
-    private var magFy = 0f
 
-    /** 鼠标模式下的悬浮按键回调 */
+    // ---- 外接鼠标 & 指针捕获状态 ----
+    @Volatile var externalMouseActive = false
+        private set
+    @Volatile var pointerCaptured = false
+        private set
+    @Volatile private var wantPointerCapture = false
+    @Volatile var lastRightClickAt = 0L
+        private set
+    @Volatile private var remoteCurFx = 0f
+    @Volatile private var remoteCurFy = 0f
+    @Volatile private var remoteCurKnown = false
+    @Volatile private var remoteCurVisible = true
+
+    private var pressedMouseButtons = 0
+    private var fallbackLeftDown = false
+    private var extVScrollAccum = 0f
+    private var extHScrollAccum = 0f
+    private var relRemX = 0f
+    private var relRemY = 0f
+    private var tpLastX = 0f
+    private var tpLastY = 0f
+    private var tpLastValid = false
+
+    /** 鼠标模式下的悬浮按键及外设状态回调 */
     var onMouseButton: ((btn: Int, down: Boolean) -> Unit)? = null
     var onModeToggle: (() -> Unit)? = null
+    var onExternalMouseChanged: ((active: Boolean) -> Unit)? = null
+    var onPointerCaptureChanged: ((captured: Boolean) -> Unit)? = null
+    var onTopEdgeHover: (() -> Unit)? = null
 
     init {
         holder.addCallback(this)
         setZOrderOnTop(false)
+        isFocusable = true
+        isFocusableInTouchMode = true
+        pointerIcon = PointerIcon.getSystemIcon(context, PointerIcon.TYPE_ARROW)
     }
 
     fun setSnapshot(s: DesktopSession.Snapshot, src: DesktopSession) {
@@ -106,6 +133,92 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
 
     fun requestRender() {
         wakeRender()
+    }
+
+    /** 同步远端光标形状到 Android 系统硬件光标（外接鼠标非锁鼠模式零延迟显示）。 */
+    fun setRemoteCursorShape(shape: String) {
+        val iconType = when (shape) {
+            "ibeam" -> PointerIcon.TYPE_TEXT
+            "wait", "appstarting" -> PointerIcon.TYPE_WAIT
+            "cross" -> PointerIcon.TYPE_CROSSHAIR
+            "hand" -> PointerIcon.TYPE_HAND
+            "sizewe" -> PointerIcon.TYPE_HORIZONTAL_DOUBLE_ARROW
+            "sizens" -> PointerIcon.TYPE_VERTICAL_DOUBLE_ARROW
+            "sizenwse" -> PointerIcon.TYPE_TOP_LEFT_DIAGONAL_DOUBLE_ARROW
+            "sizenesw" -> PointerIcon.TYPE_TOP_RIGHT_DIAGONAL_DOUBLE_ARROW
+            "sizeall" -> PointerIcon.TYPE_ALL_SCROLL
+            "no" -> PointerIcon.TYPE_NO_DROP
+            "help" -> PointerIcon.TYPE_HELP
+            else -> PointerIcon.TYPE_ARROW
+        }
+        mainHandler.post {
+            pointerIcon = PointerIcon.getSystemIcon(context, iconType)
+        }
+    }
+
+    /** 服务端回传的远端光标位置与可见性（供指针捕获/相对鼠标模式在桌面下绘制光标）。 */
+    fun updateRemoteCursor(x: Int, y: Int, visible: Boolean) {
+        remoteCurFx = x.toFloat()
+        remoteCurFy = y.toFloat()
+        remoteCurKnown = true
+        remoteCurVisible = visible
+        if (pointerCaptured) wakeRender()
+    }
+
+    /** Android 8.0+ 是否支持指针捕获（相对鼠标模式）。 */
+    fun canCapturePointer(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O
+
+    /** 开关指针捕获（锁鼠模式：捕获原始相对位移与全部鼠标按键）。 */
+    @SuppressLint("NewApi")
+    fun setPointerCaptureEnabled(enable: Boolean): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return false
+        wantPointerCapture = enable
+        if (enable) {
+            if (!hasFocus()) requestFocus()
+            requestPointerCapture()
+            // 刚收起软键盘或窗口焦点切换时，补一次 post 确保拿到捕获
+            post {
+                if (wantPointerCapture && !hasPointerCapture()) {
+                    if (!hasFocus()) requestFocus()
+                    requestPointerCapture()
+                }
+            }
+        } else {
+            releasePointerCapture()
+        }
+        return true
+    }
+
+    @SuppressLint("NewApi")
+    override fun onPointerCaptureChange(hasCapture: Boolean) {
+        super.onPointerCaptureChange(hasCapture)
+        pointerCaptured = hasCapture
+        if (!hasCapture) wantPointerCapture = false
+        relRemX = 0f
+        relRemY = 0f
+        tpLastValid = false
+        if (hasCapture) {
+            markExternalMouse(true)
+            hideMagnifier()
+        } else {
+            releaseAllMouseButtons()
+        }
+        wakeRender()
+        onPointerCaptureChanged?.invoke(hasCapture)
+    }
+
+    /** 释放全部已按下的外接鼠标按键（切后台/退出锁鼠时防粘连）。 */
+    fun releaseAllMouseButtons() {
+        fallbackLeftDown = false
+        syncMouseButtons(0)
+    }
+
+    private fun markExternalMouse(active: Boolean) {
+        if (externalMouseActive == active) return
+        externalMouseActive = active
+        if (active) hideMagnifier()
+        wakeRender()
+        mainHandler.post { onExternalMouseChanged?.invoke(active) }
     }
 
     /** 切换到鼠标模式时，把光标放到画面中央 */
@@ -121,7 +234,6 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     // ============================ 渲染 ============================
 
     private var lastDrawnGen = -1          // 上一帧画过的 gen：只画新帧，不空转
-    private var lastRenderMs = 0.0
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         surfaceReady = true
@@ -225,9 +337,15 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
             m.postTranslate(panX, panY)
             canvas.drawBitmap(bitmap!!, m, paint)
 
-            // ---- 虚拟光标 + 放大镜（鼠标模式） ----
-            if (mode == Mode.MOUSE && cursorInit) {
-                val sc = baseScale * zoom
+            val sc = baseScale * zoom
+            if (pointerCaptured) {
+                // 指针捕获模式：Android 隐藏了本地系统光标；若远端光标可见（桌面/菜单）就按远端坐标画，
+                // 3D 游戏隐藏光标时自动不画。
+                if (remoteCurVisible && remoteCurKnown) {
+                    drawCursor(canvas, panX + remoteCurFx * sc, panY + remoteCurFy * sc)
+                }
+            } else if (!externalMouseActive && mode == Mode.MOUSE && cursorInit) {
+                // 触屏虚拟鼠标模式（外接鼠标活跃时不画，改由 Android 原生 PointerIcon 显示，杜绝双光标）
                 val cx = panX + curFx * sc
                 val cy = panY + curFy * sc
                 drawCursor(canvas, cx, cy)
@@ -309,9 +427,21 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     fun viewToFrame(vx: Float, vy: Float): IntArray? {
         val s = snap ?: return null
         val sc = baseScale * zoom
+        if (sc <= 0f) return null
         val fx = ((vx - panX) / sc).toInt()
         val fy = ((vy - panY) / sc).toInt()
         return if (inFrame(fx, fy, s)) intArrayOf(fx, fy) else null
+    }
+
+    /** view 坐标 → 帧空间坐标（钳在画面边缘内，方便外接鼠标贴边点任务栏/关闭按钮）。 */
+    private fun viewToFrameClamped(vx: Float, vy: Float): IntArray? {
+        val s = snap ?: return null
+        if (s.w <= 0 || s.h <= 0) return null
+        val sc = baseScale * zoom
+        if (sc <= 0f) return null
+        val fx = ((vx - panX) / sc).toInt().coerceIn(0, s.w - 1)
+        val fy = ((vy - panY) / sc).toInt().coerceIn(0, s.h - 1)
+        return intArrayOf(fx, fy)
     }
 
     private fun inFrame(fx: Int, fy: Int, s: DesktopSession.Snapshot): Boolean =
@@ -324,7 +454,228 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
         return RectF(panX, panY, panX + s.w * sc, panY + s.h * sc)
     }
 
-    // ============================ 手势 ============================
+    // ============================ 外接鼠标 & 指针捕获 ============================
+
+    private fun isExternalMouseEvent(ev: MotionEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
+        return ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE
+    }
+
+    private fun syncMouseButtons(newMask: Int) {
+        val masked = newMask and ALL_MOUSE_BUTTONS
+        val diff = masked xor pressedMouseButtons
+        if (diff == 0) return
+        if ((diff and MotionEvent.BUTTON_SECONDARY) != 0) {
+            lastRightClickAt = System.currentTimeMillis()
+        }
+        for ((bit, btn) in MOUSE_BTN_MAP) {
+            if ((diff and bit) != 0) {
+                val down = (masked and bit) != 0
+                log("ext-mouse btn=$btn down=$down")
+                sink?.onButton(btn, down)
+            }
+        }
+        pressedMouseButtons = masked
+    }
+
+    private fun handleMouseScroll(ev: MotionEvent) {
+        val v = ev.getAxisValue(MotionEvent.AXIS_VSCROLL)
+        if (v != 0f) {
+            if ((v > 0f && extVScrollAccum < 0f) || (v < 0f && extVScrollAccum > 0f)) {
+                extVScrollAccum = 0f
+            }
+            extVScrollAccum += v
+            val steps = extVScrollAccum.toInt()
+            if (steps != 0) {
+                extVScrollAccum -= steps
+                sink?.onWheel(steps)
+            }
+        }
+        val h = ev.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        if (h != 0f) {
+            if ((h > 0f && extHScrollAccum < 0f) || (h < 0f && extHScrollAccum > 0f)) {
+                extHScrollAccum = 0f
+            }
+            extHScrollAccum += h
+            val steps = extHScrollAccum.toInt()
+            if (steps != 0) {
+                extHScrollAccum -= steps
+                sink?.onWheelH(steps)
+            }
+        }
+    }
+
+    private fun emitRelativeMove(rawDx: Float, rawDy: Float) {
+        relRemX += rawDx
+        relRemY += rawDy
+        val ix = relRemX.toInt()
+        val iy = relRemY.toInt()
+        if (ix == 0 && iy == 0) return
+        relRemX -= ix
+        relRemY -= iy
+        sink?.onRelMove(ix, iy)
+        val s = snap
+        if (s != null && remoteCurVisible) {
+            val sc = s.scale.coerceAtLeast(1).toFloat()
+            if (!remoteCurKnown) {
+                remoteCurFx = s.w / 2f
+                remoteCurFy = s.h / 2f
+                remoteCurKnown = true
+            }
+            remoteCurFx = (remoteCurFx + ix / sc).coerceIn(0f, (s.w - 1).toFloat())
+            remoteCurFy = (remoteCurFy + iy / sc).coerceIn(0f, (s.h - 1).toFloat())
+            wakeRender()
+        }
+    }
+
+    /** Android 外接鼠标悬停事件（Android 将 SOURCE_CLASS_POINTER 的 HOVER 路由到 onHoverEvent）。 */
+    override fun onHoverEvent(ev: MotionEvent): Boolean {
+        if (!isExternalMouseEvent(ev)) return super.onHoverEvent(ev)
+        markExternalMouse(true)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                if (ev.y < 6f * resources.displayMetrics.density) {
+                    onTopEdgeHover?.invoke()
+                }
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                syncMouseButtons(ev.buttonState)
+                return true
+            }
+            MotionEvent.ACTION_HOVER_EXIT -> return true
+        }
+        return super.onHoverEvent(ev)
+    }
+
+    /** Android 外接鼠标滚轮、右键/中键/侧键按下抬起（ACTION_SCROLL / ACTION_BUTTON_*）。 */
+    override fun onGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (!isExternalMouseEvent(ev)) return super.onGenericMotionEvent(ev)
+        markExternalMouse(true)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_HOVER_ENTER, MotionEvent.ACTION_HOVER_MOVE -> {
+                if (ev.y < 6f * resources.displayMetrics.density) {
+                    onTopEdgeHover?.invoke()
+                }
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                syncMouseButtons(ev.buttonState)
+                return true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                handleMouseScroll(ev)
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                if (!hasFocus()) requestFocus()
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                syncMouseButtons(ev.buttonState or ev.actionButton)
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                syncMouseButtons(ev.buttonState and ev.actionButton.inv())
+                return true
+            }
+        }
+        return super.onGenericMotionEvent(ev)
+    }
+
+    /** 外接鼠标在 onTouchEvent 中产生的按下/拖拽/抬起（确保不走触屏手势、且消费右键防系统返回）。 */
+    private fun handleExternalMouseTouch(ev: MotionEvent): Boolean {
+        markExternalMouse(true)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (!hasFocus()) requestFocus()
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                if (ev.buttonState == 0) {
+                    fallbackLeftDown = true
+                    syncMouseButtons(MotionEvent.BUTTON_PRIMARY)
+                } else {
+                    fallbackLeftDown = false
+                    syncMouseButtons(ev.buttonState)
+                }
+            }
+            MotionEvent.ACTION_MOVE -> {
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                val st = if (fallbackLeftDown && ev.buttonState == 0) MotionEvent.BUTTON_PRIMARY else ev.buttonState
+                syncMouseButtons(st)
+            }
+            MotionEvent.ACTION_UP -> {
+                viewToFrameClamped(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                fallbackLeftDown = false
+                syncMouseButtons(ev.buttonState)
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                fallbackLeftDown = false
+                syncMouseButtons(0)
+            }
+        }
+        return true
+    }
+
+    /** Android 8.0+ 指针捕获回调：接收原始相对鼠标位移（含历史采样点）、按键与滚轮。 */
+    @SuppressLint("NewApi")
+    override fun onCapturedPointerEvent(ev: MotionEvent): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return super.onCapturedPointerEvent(ev)
+        markExternalMouse(true)
+        val isTouchpad = ev.isFromSource(InputDevice.SOURCE_TOUCHPAD) &&
+            !ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_MOVE, MotionEvent.ACTION_HOVER_MOVE -> {
+                if (isTouchpad) {
+                    if (tpLastValid) emitRelativeMove(ev.x - tpLastX, ev.y - tpLastY)
+                    tpLastX = ev.x
+                    tpLastY = ev.y
+                    tpLastValid = true
+                } else {
+                    var dx = 0f
+                    var dy = 0f
+                    for (h in 0 until ev.historySize) {
+                        dx += ev.getHistoricalX(h)
+                        dy += ev.getHistoricalY(h)
+                    }
+                    dx += ev.x
+                    dy += ev.y
+                    emitRelativeMove(dx, dy)
+                }
+                syncMouseButtons(ev.buttonState)
+                return true
+            }
+            MotionEvent.ACTION_DOWN -> {
+                if (isTouchpad) {
+                    tpLastX = ev.x; tpLastY = ev.y; tpLastValid = true
+                }
+                syncMouseButtons(ev.buttonState)
+                return true
+            }
+            MotionEvent.ACTION_UP -> {
+                if (isTouchpad) tpLastValid = false
+                syncMouseButtons(ev.buttonState)
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_PRESS -> {
+                syncMouseButtons(ev.buttonState or ev.actionButton)
+                return true
+            }
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                syncMouseButtons(ev.buttonState and ev.actionButton.inv())
+                return true
+            }
+            MotionEvent.ACTION_SCROLL -> {
+                handleMouseScroll(ev)
+                return true
+            }
+            MotionEvent.ACTION_CANCEL -> {
+                tpLastValid = false
+                syncMouseButtons(0)
+                return true
+            }
+        }
+        return true
+    }
+
+    // ============================ 触屏手势 ============================
 
     private val pointers = HashMap<Int, FloatArray>()     // id -> [x, y]
     private var leftDown = false
@@ -357,6 +708,15 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     }
 
     override fun onTouchEvent(ev: MotionEvent): Boolean {
+        // 外接鼠标 / 触控板走独立直通路径，不混入触屏手势
+        if (isExternalMouseEvent(ev)) {
+            return handleExternalMouseTouch(ev)
+        }
+        // 手指触屏操作：自动切回触屏/虚拟光标显示（非锁鼠时）
+        if (!pointerCaptured && externalMouseActive) {
+            markExternalMouse(false)
+        }
+
         val s0 = snap
         if (s0 != null) {
             log("touch action=0x${Integer.toHexString(ev.actionMasked)} mode=$mode ptrs=${ev.pointerCount} " +
@@ -433,9 +793,6 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                             }
                         }
                     } else {
-                        // 鼠标模式：相对移动光标。手指移动多少，光标按比例移动；
-                        // 帧被缩小显示时按 1/scale 放大位移，手感 = 光标跟手；
-                        // 再加一点加速，让长距离移动更快到位。
                         val dx = ev.x - lastX
                         val dy = ev.y - lastY
                         moveCursorBy(dx, dy)
@@ -494,12 +851,9 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                             }
                         }
                     } else if (!mouseMoved) {
-                        // 鼠标模式轻点：两种直觉都满足 ——
-                        //   · 点在光标附近 → 沿用光标位置单击（精调小按钮）
-                        //   · 点得离光标较远 → 光标直接移到落点再单击（"点哪去哪"，最符合直觉）
                         val p = viewToFrame(ev.x, ev.y)
                         if (p == null) {
-                            clickAtCursor()          // 点在画面外：点光标
+                            clickAtCursor()
                         } else {
                             val ddx = p[0] - curFxBefore
                             val ddy = p[1] - curFyBefore
@@ -535,12 +889,7 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     private var lastX = 0f
     private var lastY = 0f
 
-    /** 鼠标模式：按手指位移移动虚拟光标（帧空间），并实时同步到远端。
-     *
-     *  增益 = 1/scale：手指在屏幕上挪 1px，光标在屏幕上也挪 1px（"跟手"）。
-     *  帧被缩小时 1/scale > 1，帧空间的位移相应放大，但屏幕上的视觉位移不变。
-     *  不加额外加速——加了会让光标一拖就冲出屏幕边界。
-     */
+    /** 鼠标模式：按手指位移移动虚拟光标（帧空间），并实时同步到远端。 */
     private fun moveCursorBy(dx: Float, dy: Float) {
         val s = snap ?: return
         initCursor()
@@ -632,6 +981,21 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     companion object {
         const val TAG = "RatDeskIn"
         private const val NEAR_CURSOR = 60f   // 帧空间：点得比这更近就沿用光标
+
+        private const val ALL_MOUSE_BUTTONS =
+            MotionEvent.BUTTON_PRIMARY or
+            MotionEvent.BUTTON_SECONDARY or
+            MotionEvent.BUTTON_TERTIARY or
+            MotionEvent.BUTTON_BACK or
+            MotionEvent.BUTTON_FORWARD
+
+        private val MOUSE_BTN_MAP = arrayOf(
+            MotionEvent.BUTTON_PRIMARY to 1,
+            MotionEvent.BUTTON_SECONDARY to 2,
+            MotionEvent.BUTTON_TERTIARY to 3,
+            MotionEvent.BUTTON_BACK to 4,
+            MotionEvent.BUTTON_FORWARD to 5,
+        )
 
         var debug = true                 // 输入链路诊断日志（真机排查用，量很小）
         private fun log(msg: String) {
