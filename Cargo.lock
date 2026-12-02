@@ -420,11 +420,13 @@ dependencies = [
 name = "ratdesk-net"
 version = "0.1.0"
 dependencies = [
+ "getrandom 0.4.3",
  "ratdesk-core",
  "ratdesk-proto",
  "rcgen",
  "rustls",
  "rustls-pemfile",
+ "serde_json",
 ]
 
 [[package]]

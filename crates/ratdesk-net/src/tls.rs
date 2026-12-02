@@ -1,9 +1,21 @@
 //! rustls 配置与 TLS 连接包装。控制端不做 CA 校验，改用指纹（spec §1）。
 
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use crate::cert::CertBundle;
+use ratdesk_core::server::Conn;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{
+    CertificateDer, PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer,
+    ServerName, UnixTime,
+};
+use rustls::{DigitallySignedStruct, Error, SignatureScheme};
+
+use crate::cert::{CertBundle, KeyKind};
+use crate::tofu;
 
 /// TLS 上的一条连接，实现 `ratdesk_core::server::Conn`。
 #[derive(Debug)]
@@ -12,19 +24,188 @@ pub enum TlsConn {
     Client(rustls::StreamOwned<rustls::ClientConnection, TcpStream>),
 }
 
-/// 被控端配置：TLS 1.2+，用已加载的证书。
-pub fn server_config(cert: &CertBundle) -> std::io::Result<Arc<rustls::ServerConfig>> {
-    unimplemented!("WP3")
+impl Read for TlsConn {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Server(stream) => stream.read(buf),
+            Self::Client(stream) => stream.read(buf),
+        }
+    }
 }
 
-/// 控制端配置：接受任何证书，握手后由调用方取对端证书算指纹再做 TOFU。
-pub fn client_config() -> Arc<rustls::ClientConfig> {
-    unimplemented!("WP3：自定义 ServerCertVerifier，仍须校验握手签名")
+impl Write for TlsConn {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Server(stream) => stream.write(buf),
+            Self::Client(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Server(stream) => stream.flush(),
+            Self::Client(stream) => stream.flush(),
+        }
+    }
+}
+
+impl Conn for TlsConn {
+    fn set_timeout(&mut self, duration: Option<Duration>) -> io::Result<()> {
+        let socket = match self {
+            Self::Server(stream) => &stream.sock,
+            Self::Client(stream) => &stream.sock,
+        };
+        socket.set_read_timeout(duration)?;
+        socket.set_write_timeout(duration)
+    }
+}
+
+/// 被控端配置：TLS 1.2+，用已加载的证书。
+pub fn server_config(cert: &CertBundle) -> io::Result<Arc<rustls::ServerConfig>> {
+    let chain = vec![CertificateDer::from(cert.cert_der.clone())];
+    let key = match cert.key_kind {
+        KeyKind::Pkcs1 => PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(cert.key_der.clone())),
+        KeyKind::Pkcs8 => PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.key_der.clone())),
+        KeyKind::Sec1 => PrivateKeyDer::Sec1(PrivateSec1KeyDer::from(cert.key_der.clone())),
+    };
+    let signing_key = rustls::crypto::ring::sign::any_supported_type(&key)
+        .map_err(|e| io::Error::other(format!("TLS 私钥加载失败: {e}")))?;
+    // Python v1.15 的纯 Python 证书没有 X.509 v3 version 字段；webpki 的
+    // with_single_cert 会拒绝它。这里只把证书原样交给客户端，不在服务端重新解析，
+    // 以保住老用户的证书指纹与目标机 ID（参 DECISIONS D6）。
+    let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
+    let config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(StaticResolver { certified }));
+    Ok(Arc::new(config))
+}
+
+#[derive(Debug)]
+struct StaticResolver {
+    certified: Arc<rustls::sign::CertifiedKey>,
+}
+
+impl rustls::server::ResolvesServerCert for StaticResolver {
+    fn resolve(
+        &self,
+        _client_hello: rustls::server::ClientHello<'_>,
+    ) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        Some(self.certified.clone())
+    }
+}
+
+/// 控制端配置：握手时按 `known_hosts` 校验指纹；首次连接是否信任由 `trust_new` 决定。
+pub fn client_config(
+    known_hosts: &Path,
+    label: &str,
+    trust_new: bool,
+) -> Arc<rustls::ClientConfig> {
+    let verifier = Arc::new(ToFuVerifier {
+        known_hosts: known_hosts.to_path_buf(),
+        label: label.to_owned(),
+        trust_new,
+        provider: Arc::new(rustls::crypto::ring::default_provider()),
+    });
+    let config = rustls::ClientConfig::builder()
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    Arc::new(config)
 }
 
 /// 对 TCP 设 TCP_NODELAY（spec §1；py:1400）。
-/// Python 还把收发缓冲设成 4 MiB，但 std 没有这个接口：要么批准 `socket2`，要么放进 platform 用 unsafe。
-/// **待决定**（见工作包 WP3），决定之前只设 NODELAY，并在 WP3 报告里给出吞吐对比。
-pub fn tune(tcp: &TcpStream) -> std::io::Result<()> {
-    unimplemented!("WP3：参 py:1400")
+/// Python 还把收发缓冲设成 4 MiB，但 std 没有这个接口；D8 决定先只设 NODELAY。
+pub fn tune(tcp: &TcpStream) -> io::Result<()> {
+    tcp.set_nodelay(true)
+}
+
+/// 建立一条到 `host:port` 的 TLS 客户端连接。
+pub fn connect_tls(
+    tcp: TcpStream,
+    known_hosts: &Path,
+    label: &str,
+    host: &str,
+    trust_new: bool,
+) -> io::Result<(TlsConn, String)> {
+    tune(&tcp)?;
+    let config = client_config(known_hosts, label, trust_new);
+    let server_name = ServerName::try_from(host.to_owned())
+        .or_else(|_| ServerName::try_from("ratdesk.local".to_owned()))
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "非法服务器名"))?;
+    let connection = rustls::ClientConnection::new(config, server_name)
+        .map_err(|e| io::Error::other(format!("TLS 客户端配置失败: {e}")))?;
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    stream
+        .conn
+        .complete_io(&mut stream.sock)
+        .map_err(|e| io::Error::other(format!("TLS 握手失败: {e}")))?;
+    let cert = stream
+        .conn
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "对端没有证书"))?;
+    let fingerprint = ratdesk_proto::auth::fingerprint(cert.as_ref());
+    Ok((TlsConn::Client(stream), fingerprint))
+}
+
+#[derive(Debug)]
+struct ToFuVerifier {
+    known_hosts: PathBuf,
+    label: String,
+    trust_new: bool,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl ServerCertVerifier for ToFuVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: UnixTime,
+    ) -> Result<ServerCertVerified, Error> {
+        let fingerprint = ratdesk_proto::auth::fingerprint(end_entity.as_ref());
+        match tofu::check(&self.known_hosts, &self.label, &fingerprint, self.trust_new) {
+            Ok(tofu::Verdict::Mismatch { recorded }) => Err(Error::General(format!(
+                "证书指纹与记录不一致（记录 {recorded}，当前 {fingerprint}）"
+            ))),
+            Ok(_) => Ok(ServerCertVerified::assertion()),
+            Err(e) => Err(Error::General(e.to_string())),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
 }
