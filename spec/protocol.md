@@ -300,7 +300,7 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 
 | 文件 | 所有者 | 说明 |
 |---|---|---|
-| `server_cert.pem` + `server_key.pem` | 被控端 | 自签名 RSA-2048；私钥是 PKCS#1 PEM（`RSA PRIVATE KEY`，py:362–365、py:384）。决定指纹和目标机 ID（§1.1），**必须原样复用** |
+| `server_cert.pem` + `server_key.pem` | 被控端 | 自签名证书。已有文件**必须原样复用**（常见为 RSA-2048 + PKCS#1 `RSA PRIVATE KEY`，py:362–365、py:384）；Rust 新生成用 ECDSA P-256 + PKCS#8 `PRIVATE KEY`（参 `DECISIONS` D6）。决定指纹和目标机 ID（§1.1） |
 | `known_hosts.json` | 控制端 | TOFU 指纹记录（py:74、py:1369） |
 | `hosts.json` | GUI 控制端 | 主机簿；Windows 上密码用 DPAPI 加密（py:5188、py:6032） |
 | `menu.json` | CLI 菜单 | 上次的参数 |
