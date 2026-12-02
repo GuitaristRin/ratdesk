@@ -26,6 +26,7 @@ class DesktopSession(
     quality: String = "auto",
     clipSync: Boolean = true,
     private val listener: Listener? = null,
+    viewW: Int = 0,
 ) {
     interface Listener {
         fun onFrame(s: DesktopSession) {}
@@ -75,8 +76,16 @@ class DesktopSession(
     private val reader: Thread
     private val json = Json { ignoreUnknownKeys = true }
 
+    // ---- 输入发送：所有上行键鼠事件经专用线程写出（主线程禁止网络 IO）----
+    private val inputQueue = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
+    @Volatile private var pendingMm: JsonObject? = null
+    private val MM_FLUSH = buildJsonObject { put("op", "__mm_flush") }   // 占位：把 pendingMm 发出去
+    private val sender: Thread
+
     init {
-        val r = client.call("desktop_begin", "quality" to quality)
+        // 把控制端屏幕宽度告诉服务端：它据此不要发超过屏幕分辨率的帧（手机上省一半解码）
+        val r = if (viewW > 0) client.call("desktop_begin", "quality" to quality, "view_w" to viewW)
+               else client.call("desktop_begin", "quality" to quality)
         val tok = r["token"].toString().trim('"')
         if (tok.isEmpty()) throw RemoteError("desktop_begin 未返回 token")
         token = tok
@@ -95,6 +104,11 @@ class DesktopSession(
         stream.sendJson(buildJsonObject {
             put("token", token); put("mode", "desktop_stream")
         })
+        // 输入发送线程：所有上行键鼠事件都经它写出（主线程禁止网络 IO）
+        sender = Thread({ senderLoop() }, "ratdesk-input").also {
+            it.isDaemon = true
+            it.start()
+        }
         setClipSync(clipSync)
         reader = Thread({
             try {
@@ -113,64 +127,111 @@ class DesktopSession(
     }
 
     // ============================ 输入（上行） ============================
+    //
+    // 关键：Android 禁止在主线程做网络 IO（NetworkOnMainThreadException）。
+    // 输入事件来自 UI 线程的 onTouchEvent，所以这里只入队，
+    // 由专用发送线程串行写 socket —— 既合规又天然保序。
+    // mm（鼠标移动）频率极高，队列里只保留最新一条：中间位置没有意义，
+    // 合并后延迟更低，也不会把按键事件挤在后面。
+
+    /** UI 线程调用：投递一个输入事件。 */
+    private fun enqueue(obj: JsonObject) {
+        if (closed) return
+        if (obj["op"]?.toString()?.trim('"') == "mm") {
+            pendingMm = obj                      // 合并：只留最新的位置
+            if (inputQueue.size == 0) inputQueue.offer(MM_FLUSH)   // 队列空才唤醒，避免堆积
+        } else {
+            inputQueue.offer(obj)                // 按键/滚轮等：严格保序
+        }
+    }
+
+    private fun senderLoop() {
+        while (!closed) {
+            val item = try {
+                inputQueue.take()
+            } catch (_: InterruptedException) {
+                break
+            }
+            if (item === MM_FLUSH) {
+                // 先把队列里排在后面的按键前的最新 mm 发掉，再继续
+                val mm = pendingMm
+                pendingMm = null
+                if (mm != null) writeSocket(mm)
+            } else {
+                // 发按键前，先把积压的 mm 发出去，保证"先移动到位再点击"
+                val mm = pendingMm
+                pendingMm = null
+                if (mm != null) writeSocket(mm)
+                writeSocket(item)
+            }
+        }
+    }
+
+    private fun writeSocket(obj: JsonObject) {
+        try {
+            input.sendJson(obj)
+            if (obj["op"]?.toString()?.trim('"') != "mm") {
+                System.err.println("RatDeskIn: sent: $obj")
+            }
+        } catch (e: Exception) {
+            System.err.println("RatDeskIn: send FAILED: $obj -> $e")
+        }
+    }
 
     /** 鼠标移动（帧空间坐标）。 */
-    fun mouseMove(x: Int, y: Int) = sendOp(buildJsonObject {
+    fun mouseMove(x: Int, y: Int) = enqueue(buildJsonObject {
         put("op", "mm"); put("x", x); put("y", y)
     })
 
     /** btn: 1=左 2=右 3=中。 */
-    fun mouseDown(btn: Int) = sendOp(buildJsonObject {
+    fun mouseDown(btn: Int) = enqueue(buildJsonObject {
         put("op", "md"); put("btn", btn)
     })
 
-    fun mouseUp(btn: Int) = sendOp(buildJsonObject {
+    fun mouseUp(btn: Int) = enqueue(buildJsonObject {
         put("op", "mu"); put("btn", btn)
     })
 
     /** 垂直滚轮，d>0 向上。 */
-    fun wheel(d: Int) = sendOp(buildJsonObject {
+    fun wheel(d: Int) = enqueue(buildJsonObject {
         put("op", "wh"); put("d", d)
     })
 
-    fun wheelH(d: Int) = sendOp(buildJsonObject {
+    fun wheelH(d: Int) = enqueue(buildJsonObject {
         put("op", "whh"); put("d", d)
     })
 
-    fun keyDown(vk: Int) = sendOp(buildJsonObject {
+    fun keyDown(vk: Int) = enqueue(buildJsonObject {
         put("op", "kd"); put("vk", vk)
     })
 
-    fun keyUp(vk: Int) = sendOp(buildJsonObject {
+    fun keyUp(vk: Int) = enqueue(buildJsonObject {
         put("op", "ku"); put("vk", vk)
     })
 
-    fun setQuality(q: String) = sendOp(buildJsonObject {
+    fun setQuality(q: String) = enqueue(buildJsonObject {
         put("op", "quality"); put("q", q)
     })
 
-    fun resync() = sendOp(buildJsonObject { put("op", "resync") })
+    fun resync() = enqueue(buildJsonObject { put("op", "resync") })
 
-    fun setMonitor(i: Int) = sendOp(buildJsonObject {
+    fun setMonitor(i: Int) = enqueue(buildJsonObject {
         put("op", "mon"); put("i", i)
     })
 
-    fun releaseAll() = sendOp(buildJsonObject { put("op", "release") })
+    fun releaseAll() = enqueue(buildJsonObject { put("op", "release") })
 
-    fun setViewOnly(ro: Boolean) = sendOp(buildJsonObject {
+    fun setViewOnly(ro: Boolean) = enqueue(buildJsonObject {
         put("op", "view"); put("ro", ro)
     })
 
-    fun setClipSync(on: Boolean) = sendOp(buildJsonObject {
+    fun setClipSync(on: Boolean) = enqueue(buildJsonObject {
         put("op", "clipsync"); put("on", on)
     })
 
-    private fun sendOp(obj: JsonObject) {
-        if (closed) return
-        try {
-            input.sendJson(obj)
-        } catch (_: Exception) {
-        }
+    /** 会话建立后调用一次：按顺序发送初始控制消息。 */
+    private fun startSender(initial: List<JsonObject>) {
+        for (o in initial) enqueue(o)
     }
 
     // ============================ 帧接收（下行） ============================
@@ -214,6 +275,7 @@ class DesktopSession(
     }
 
     private fun applyFrame(head: ByteArray) {
+        val tDecStart = System.nanoTime()
         val sw = Wire.u16(head, 1)
         val sh = Wire.u16(head, 3)
         val flags = head[5].toInt() and 0xFF
@@ -257,32 +319,45 @@ class DesktopSession(
                 pixels = IntArray(sw * sh)
                 scale = head[6].toInt() and 0xFF
             }
-            var pos = 0
+            // BGRX 字节流 → ARGB int 数组。
+            // 小端读出的 int 是 0xXXRRGGBB（byte0=B 在最低位）；ARGB 要 0xAARRGGBB，
+            // 所以只需把高 8 位换成 0xFF。用 IntBuffer 批量读，省掉逐字节的 4 次 get + 拼装。
+            val rawInts = java.nio.ByteBuffer.wrap(raw)
+                .order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+            var pos = 0                                  // 像素索引（raw 内）
             for (r in 0 until nrect) {
                 val x = Wire.u16(head, 9 + r * 8)
                 val y = Wire.u16(head, 11 + r * 8)
                 val rw = Wire.u16(head, 13 + r * 8)
                 val rh = Wire.u16(head, 15 + r * 8)
                 for (i in 0 until rh) {
-                    var src = pos + i * rw * 4
                     var dst = (y + i) * sw + x
                     for (c in 0 until rw) {
-                        val b = raw[src].toInt() and 0xFF
-                        val g = raw[src + 1].toInt() and 0xFF
-                        val rr = raw[src + 2].toInt() and 0xFF
-                        pixels[dst] = (0xFF shl 24) or (rr shl 16) or (g shl 8) or b
-                        src += 4
+                        pixels[dst] = (rawInts.get(pos) and 0x00FFFFFF) or 0xFF000000.toInt()
                         dst++
+                        pos++
                     }
                 }
-                pos += rw * rh * 4
             }
             frames++
             bytesIn += wire
+            lastDecodeMs = (System.nanoTime() - tDecStart) / 1_000_000.0
+            val now = System.currentTimeMillis()
+            if (now - lastPerfLog > 2000) {
+                lastPerfLog = now
+                System.err.println(String.format(java.util.Locale.US,
+                    "RatDeskPerf: %dx%d scale=%d dec=%.1fms wire=%dKB/frame",
+                    w, h, scale, lastDecodeMs, wire / 1024))
+            }
         }
         gen.incrementAndGet()
         listener?.onFrame(this)
     }
+
+    /** 最近一帧的解码耗时（含解压 + 转换），ms。给 UI 看性能用。 */
+    @Volatile var lastDecodeMs = 0.0
+        private set
+    private var lastPerfLog = 0L
 
     /** UI 侧取走当前帧（浅拷贝引用 + 尺寸），在 frameLock 内完成一致性快照。 */
     fun snapshot(): Snapshot {
@@ -291,12 +366,18 @@ class DesktopSession(
         }
     }
 
+    /** 在帧锁内执行一段读取像素的代码（渲染线程拷贝 Bitmap 时用，避免撕裂帧）。 */
+    fun <T> withFrameLock(block: () -> T): T = frameLock.withLock { block() }
+
     class Snapshot(val pixels: IntArray, val w: Int, val h: Int, val scale: Int, val gen: Int)
 
     fun close() {
+        if (closed) return
         selfClose = true
+        // 先把 bye 直接写出（此时还在调用线程，不能走队列：closed 一置位队列就不再接收）
+        try { input.sendJson(buildJsonObject { put("op", "bye") }) } catch (_: Exception) {}
         closed = true
-        sendOp(buildJsonObject { put("op", "bye") })
+        sender.interrupt()
         try { stream.close() } catch (_: Exception) {}
         try { input.close() } catch (_: Exception) {}
     }

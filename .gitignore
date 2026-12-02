@@ -19,3 +19,5 @@ local.properties
 
 # Agent 生成产物（如决策看板静态页）
 .artifacts/
+# Kotlin build cache
+android/.kotlin/

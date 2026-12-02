@@ -188,18 +188,25 @@ class RatClient(
     }
 
     fun close() {
+        if (closed) return
         closed = true
-        try {
-            ctlLock.withLock {
-                try {
+        // 只尝试发 bye，但不无限等响应：如果另一个线程正持锁在 call() 里阻塞，
+        // 原来的 withLock 会永远卡住。用 tryLock(短超时) 兜底。
+        val locked = try { ctlLock.tryLock(500, java.util.concurrent.TimeUnit.MILLISECONDS) } catch (_: InterruptedException) { false }
+        if (locked) {
+            try {
+                sock?.soTimeout = 500
+                val i = inp
+                if (i != null) {
                     sendJson(buildJsonObject { put("op", "bye") })
-                    Wire.readPacket(inp ?: return@withLock)
-                } catch (_: Exception) {
+                    Wire.readPacket(i)
                 }
+            } catch (_: Exception) {
+            } finally {
+                ctlLock.unlock()
             }
-        } finally {
-            try { sock?.close() } catch (_: Exception) {}
         }
+        try { sock?.close() } catch (_: Exception) {}
     }
 
     /** 一条数据连接（首条消息 {"token","mode"} 之后就是裸消息流）。 */
