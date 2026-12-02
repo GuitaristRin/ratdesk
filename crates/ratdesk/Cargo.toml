@@ -8,3 +8,9 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+ratdesk-proto.workspace = true
+ratdesk-core.workspace = true
+ratdesk-net.workspace = true
+ratdesk-platform.workspace = true
