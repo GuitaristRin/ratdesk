@@ -278,13 +278,21 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
         },
         ctx.clock.now(),
     );
+    let batch_json: Vec<Value> = batch
+        .iter()
+        .map(|(rel, size)| json!({"rel": rel, "size": size}))
+        .collect();
+    let big_json: Vec<Value> = big
+        .iter()
+        .map(|(rel, size)| json!({"rel": rel, "size": size}))
+        .collect();
     let mut out = ok();
     out.insert("kind".into(), "batch".into());
     out.insert("base".into(), path_text(&path).into());
     out.insert("token".into(), token.into());
     out.insert("dirs".into(), to_value(&dirs));
-    out.insert("batch".into(), to_value(&batch));
-    out.insert("big".into(), to_value(&big));
+    out.insert("batch".into(), Value::Array(batch_json));
+    out.insert("big".into(), Value::Array(big_json));
     out.insert("total".into(), total.into());
     Ok(out)
 }
@@ -451,6 +459,8 @@ fn op_info(ctx: &ServerCtx, sess: &Session) -> Map<String, Value> {
     out.insert("host".into(), host_name().into());
     out.insert("user".into(), user_name().into());
     out.insert("platform".into(), ctx.platform.name.into());
+    // 现有 Python 控制端无条件读取 info.python；Rust 端填自己的版本串，避免它 KeyError。
+    out.insert("python".into(), ctx.config.app_version.clone().into());
     out.insert(
         "cpu".into(),
         std::thread::available_parallelism()

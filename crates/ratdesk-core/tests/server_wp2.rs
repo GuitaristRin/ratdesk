@@ -716,6 +716,13 @@ fn batch_put_and_get() {
 
     let begin = c.call("get_begin", json!({"path": "in"}));
     assert_eq!(begin["kind"], "batch");
+    assert!(
+        begin["batch"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["rel"] == "a/b.txt")
+    );
     let token = begin["token"].as_str().unwrap().to_owned();
     let (mut client, thread) = data_start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
     let mut entries = Vec::new();
