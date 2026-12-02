@@ -2,11 +2,14 @@ package ratdesk.android
 
 import android.annotation.SuppressLint
 import android.graphics.Color
+import android.hardware.input.InputManager
+import android.os.Build
 import android.os.Bundle
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
@@ -18,7 +21,6 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -26,7 +28,7 @@ import androidx.appcompat.app.AppCompatActivity
 import ratdesk.protocol.DesktopSession
 import ratdesk.protocol.RatClient
 
-/** 会话页：连接 → 远程画面 + 工具栏 + 快捷键面板。 */
+/** 会话页：连接 → 远程画面 + 工具栏 + 快捷键面板 + 外接键鼠/指针捕获。 */
 class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     private var client: RatClient? = null
@@ -37,28 +39,67 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     private lateinit var hiddenInput: EditText
     private val qualities = listOf("auto", "fluent", "hd", "eco")
     private val stickyMods = HashMap<String, Button>()   // Win/Ctrl/Alt/Shift
+    private val pressedPhysicalKeys = HashSet<Int>()     // 物理键盘当前按住的 VK（失焦时统一释放）
     private var backAt = 0L
-    private var lastGen = 0
     private var framesAtT = 0L
     private var t0 = 0L
+    private var lastFps = 0.0
 
-    // ---- 悬浮工具栏 / 鼠标模式按键 ----
+    // ---- 悬浮工具栏 / 鼠标模式按键 / 外设状态 ----
     private lateinit var toolbar: LinearLayout
     private lateinit var mouseBar: LinearLayout
     private lateinit var leftBtn: Button
     private lateinit var wheelBtn: Button
+    private var captureBtn: Button? = null
     private var toolbarHideRun: Runnable? = null
-    private var leftLocked = false          // 左键双击锁定（拖拽用）
-    private var lastStatusAt = 0L             // 状态栏上次刷新时刻
-    private var firstFrameAt = 0L             // 本会话第一帧到达时刻0=还没到）
+    private var leftLocked = false          // 左键长按锁定（拖拽用）
+    private var lastStatusAt = 0L           // 状态栏上次刷新时刻
+    private var firstFrameAt = 0L           // 本会话第一帧到达时刻（0=还没到）
+
+    private var inputManager: InputManager? = null
+    private var extMouseCount = 0
+    private var extKeyboardCount = 0
+
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) {
+            val prevM = extMouseCount
+            val prevK = extKeyboardCount
+            refreshPeripherals()
+            if (extMouseCount > prevM) {
+                Toast.makeText(
+                    this@SessionActivity,
+                    "已连接外接鼠标（支持悬停/右键/滚轮，点「锁鼠」可开启相对模式）",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else if (extKeyboardCount > prevK) {
+                Toast.makeText(this@SessionActivity, "已连接外接键盘", Toast.LENGTH_SHORT).show()
+            }
+            updateStatus(force = true)
+        }
+
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            val prevM = extMouseCount
+            refreshPeripherals()
+            if (extMouseCount == 0 && prevM > 0 && deskView.pointerCaptured) {
+                deskView.setPointerCaptureEnabled(false)
+            }
+            updateStatus(force = true)
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            refreshPeripherals()
+            updateStatus(force = true)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        @Suppress("DEPRECATION")
         window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         // 边到边必须在 setContentView 之前设置：AppCompat 的内容视图在 setContentView
         // 时就按系统栏内边距布局，之后再改 decor 不生效（实测 ColorOS 仍留 115px 导航栏）
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
             window.attributes.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -70,16 +111,33 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         val quality = intent.getStringExtra("quality") ?: "auto"
 
         val pad = (10 * resources.displayMetrics.density).toInt()
+        val btnPad = (7 * resources.displayMetrics.density).toInt()
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
         // ---- 远程画面：始终占满整个窗口，工具栏/面板全部悬浮在它上面 ----
         deskView = DeskView(this)
         deskView.sink = this
+        deskView.onTopEdgeHover = { pokeToolbar() }
+        deskView.onExternalMouseChanged = { updateMouseBarVisibility() }
+        deskView.onPointerCaptureChanged = { captured ->
+            updateCaptureButton(captured)
+            updateMouseBarVisibility()
+            updateStatus(force = true)
+            if (captured) {
+                Toast.makeText(
+                    this,
+                    "已锁鼠（相对模式）：支持3D视角与侧键；手指点屏幕顶部或按 Ctrl+Alt+Shift+G 解锁",
+                    Toast.LENGTH_LONG
+                ).show()
+            } else {
+                Toast.makeText(this, "已退出锁鼠", Toast.LENGTH_SHORT).show()
+            }
+        }
         root.addView(deskView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // ---- 顶部工具栏（悬浮，3 秒无操作自动隐藏；从屏幕顶部下滑唤出） ----
+        // ---- 顶部工具栏（悬浮，3 秒无操作自动隐藏；从屏幕顶部下滑/鼠标顶边唤出） ----
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setBackgroundColor(0xCC10151F.toInt())
@@ -107,8 +165,8 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
         fun barBtn(s: String, onClick: (View) -> Unit) =
             Button(this).apply {
-                text = s; textSize = 12f; setPadding(pad, 0, pad, 0); minWidth = 0
-                minimumWidth = 0
+                text = s; textSize = 12f; setPadding(btnPad, 0, btnPad, 0); minWidth = 0
+                minimumWidth = 0; isAllCaps = false
                 setBackgroundColor(0x00000000); setTextColor(0xFF9FB4FF.toInt())
                 setOnClickListener(onClick)
             }
@@ -116,12 +174,31 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             val next = if (deskView.mode == DeskView.Mode.MOUSE) DeskView.Mode.TOUCH else DeskView.Mode.MOUSE
             deskView.mode = next
             (v as Button).text = if (next == DeskView.Mode.MOUSE) "模式:鼠标" else "模式:触控"
-            mouseBar.visibility = if (next == DeskView.Mode.MOUSE) View.VISIBLE else View.GONE
-            Toast.makeText(this, if (next == DeskView.Mode.MOUSE) "鼠标模式：拖动移动光标，轻点=左键" else "触控模式：手指直接点画面",
-                Toast.LENGTH_SHORT).show()
+            updateMouseBarVisibility()
+            Toast.makeText(
+                this,
+                if (next == DeskView.Mode.MOUSE) "鼠标模式：拖动移动光标，轻点=左键" else "触控模式：手指直接点画面",
+                Toast.LENGTH_SHORT
+            ).show()
             pokeToolbar()
         }
         bar.addView(modeBtn)
+
+        if (deskView.canCapturePointer()) {
+            val cap = barBtn("锁鼠") {
+                val want = !deskView.pointerCaptured
+                if (want) {
+                    // 进入指针捕获前先收起软键盘/面板，确保 DeskView 拿到焦点
+                    hideSoftKeyboard()
+                    keysPanel.visibility = View.GONE
+                }
+                deskView.setPointerCaptureEnabled(want)
+                pokeToolbar()
+            }
+            captureBtn = cap
+            bar.addView(cap)
+        }
+
         bar.addView(barBtn("键盘") { toggleKeyboard(); pokeToolbar() })
         bar.addView(barBtn("按键") {
             keysPanel.visibility = if (keysPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
@@ -134,7 +211,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         toolbar = bar
 
-        // ---- 鼠标模式悬浮键（屏幕右侧竖排，半透明） ----
+        // ---- 鼠标模式悬浮键（屏幕右侧竖排，半透明；外接鼠标活跃或锁鼠时自动隐藏） ----
         mouseBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(0x6610151F.toInt())
@@ -188,17 +265,21 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         // ---- 隐藏输入框：承载软键盘 ----
         hiddenInput = EditText(this).apply {
             alpha = 0.03f; textSize = 1f
-            inputType = InputType.TYPE_CLASS_TEXT
+            visibility = View.GONE
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             addTextChangedListener(object : TextWatcher {
                 override fun beforeTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun onTextChanged(s: CharSequence?, a: Int, b: Int, c: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     val txt = s?.toString() ?: return
+                    if (txt.isEmpty()) return
                     for (ch in txt) {
                         if (ch == '\u0000') continue
-                        Vk.fromChar(ch)?.let { vk ->
-                            ds?.keyDown(vk)
-                            ds?.keyUp(vk)
+                        Vk.fromCharSpec(ch)?.let { spec ->
+                            if (spec.shift) ds?.keyDown(0xA0)
+                            ds?.keyDown(spec.vk)
+                            ds?.keyUp(spec.vk)
+                            if (spec.shift) ds?.keyUp(0xA0)
                         }
                     }
                     s.clear()
@@ -208,8 +289,15 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         root.addView(hiddenInput, FrameLayout.LayoutParams(1, 1, Gravity.BOTTOM or Gravity.START))
 
         setContentView(root)
+        deskView.requestFocus()
         applyImmersive()
         scheduleToolbarHide()
+
+        // 监听 USB-OTG / 蓝牙键鼠热插拔
+        inputManager = getSystemService(INPUT_SERVICE) as? InputManager
+        refreshPeripherals()
+        inputManager?.registerInputDeviceListener(inputDeviceListener, mainHandler)
+        updateMouseBarVisibility()
 
         // 连接参数存下来，断线重连要用
         connHost = host; connPort = port; connPw = pw; connQuality = quality
@@ -217,6 +305,46 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         // 连接状态覆盖层（断开/重连中/失败时盖在画面上）
         buildOverlay(root)
         startSession()
+    }
+
+    // ============================ 外设检测 ============================
+
+    private fun refreshPeripherals() {
+        val im = inputManager ?: return
+        var mice = 0
+        var kbs = 0
+        for (id in im.inputDeviceIds) {
+            val dev = im.getInputDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            val src = dev.sources
+            if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) mice++
+            if (dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) kbs++
+        }
+        extMouseCount = mice
+        extKeyboardCount = kbs
+    }
+
+    private fun peripheralBadge(): String {
+        val parts = ArrayList<String>(2)
+        if (extMouseCount > 0) parts.add("鼠")
+        if (extKeyboardCount > 0) parts.add("键")
+        val devTag = if (parts.isEmpty()) "" else " [外设:${parts.joinToString("+")}]"
+        val capTag = if (deskView.pointerCaptured) " [锁鼠]" else ""
+        return devTag + capTag
+    }
+
+    private fun updateCaptureButton(captured: Boolean) {
+        val b = captureBtn ?: return
+        b.text = if (captured) "锁鼠:开" else "锁鼠"
+        b.setBackgroundColor(if (captured) 0xFF4E7CFF.toInt() else 0x00000000)
+        b.setTextColor(if (captured) 0xFFFFFFFF.toInt() else 0xFF9FB4FF.toInt())
+    }
+
+    private fun updateMouseBarVisibility() {
+        val show = deskView.mode == DeskView.Mode.MOUSE &&
+            !deskView.externalMouseActive &&
+            !deskView.pointerCaptured
+        mouseBar.visibility = if (show) View.VISIBLE else View.GONE
     }
 
     // ============================ 连接 / 断线重连 ============================
@@ -241,20 +369,14 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             try {
                 val c = RatClient(connHost, connPort, connPw, "android-" + BuildConfig.VERSION_NAME)
                 c.connect()
-                // 告诉服务端"画面在屏幕上实际占多宽"：手机横屏 20:9 比显示器 16:10 更宽，
-                // 画面是按高度适配的，所以用高度 × 显示器宽高比 折算。
-                // 例：手机 2400x1080、显示器 2560x1600 → 画面 1728x1080 → 传 1728，
-                // 服务端据此把帧缩到 1280x800（解码量降到 1/4，显示放大 1.35 倍几乎看不出）。
                 val vw = (resources.displayMetrics.heightPixels * 16 / 10)
                     .coerceAtLeast(800)
                 val session = DesktopSession(c, connQuality, false, object : DesktopSession.Listener {
                     override fun onFrame(s: DesktopSession) {
                         if (firstFrameAt == 0L) {
                             firstFrameAt = System.currentTimeMillis()
-                            runOnUiThread { hideOverlay() }   // 第一帧到了：撤掉"等待画面"
+                            runOnUiThread { hideOverlay() }
                         }
-                        // 像素直接交给渲染线程，不经过 UI 线程（30fps 下每秒 30 个 UI 任务没意义，
-                        // 还会和读线程抢 frameLock）。状态栏文字 1 秒刷新一次就够。
                         deskView.setSnapshot(s.snapshot(), s)
                         val now = System.currentTimeMillis()
                         if (now - lastStatusAt > 1000) {
@@ -263,9 +385,17 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                         }
                     }
 
+                    override fun onCursor(s: DesktopSession, shape: String) {
+                        deskView.setRemoteCursorShape(shape)
+                    }
+
+                    override fun onCursorState(
+                        s: DesktopSession, shape: String, x: Int, y: Int, visible: Boolean
+                    ) {
+                        deskView.updateRemoteCursor(x, y, visible)
+                    }
+
                     override fun onPaused(s: DesktopSession, reason: String, msg: String) {
-                        // 被控端锁屏/断开/RDP 未显示时：抓不到屏，键鼠也注不进那个会话。
-                        // 必须用覆盖层告诉用户，否则会以为"控制不了"是 App 坏了。
                         runOnUiThread {
                             statusText.text = "已暂停：$msg"
                             val why = when (reason) {
@@ -287,14 +417,12 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                     }
 
                     override fun onEnded(s: DesktopSession, msg: String) {
-                        // 被控端主动结束（对方点了停止被控端 / 对方退出）——不重连
                         runOnUiThread {
                             showOverlay("会话已结束", msg, retry = true)
                         }
                     }
 
                     override fun onError(s: DesktopSession, err: String) {
-                        // 网络断了：自动重连
                         runOnUiThread { onDisconnected(err) }
                     }
                 }, viewW = vw)
@@ -303,12 +431,10 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                 runOnUiThread {
                     deskView.session = session
                     deskView.zoomReset()
-                    statusText.text = "已连接 ${c.peerUser}@${c.peerHost}"
+                    statusText.text = "已连接 ${c.peerUser}@${c.peerHost}${peripheralBadge()}"
                     t0 = System.currentTimeMillis()
-                    // 连上了但还没收到第一帧：显示"等待画面"，别让用户看着纯黑以为卡死
                     firstFrameAt = 0L
                     showOverlay("已连接", "正在等待被控端画面…", retry = false)
-                    // 10 秒还没来画面：多半是被控端抓不到屏（RDP 窗口未显示 / 锁屏）
                     mainHandler.postDelayed({
                         if (firstFrameAt == 0L && !isFinishing) {
                             showOverlay("已连接，但没有画面",
@@ -328,7 +454,6 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                 val msg = e.message ?: e.javaClass.simpleName
                 runOnUiThread {
                     if (reconnectAttempt == 0) {
-                        // 首次连接就失败：不自动重试（多半是密码错/IP 错），给重试按钮
                         showOverlay("连接失败", msg, retry = true)
                     } else {
                         scheduleReconnect(msg)
@@ -356,7 +481,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             return
         }
         reconnectAttempt++
-        val delay = (600L * reconnectAttempt).coerceAtMost(4000L)    // 0.6s, 1.2s, ... 最长 4s
+        val delay = (600L * reconnectAttempt).coerceAtMost(4000L)
         showOverlay("连接已断开", "正在重连（第 $reconnectAttempt 次）…\n$reason", retry = false)
         mainHandler.postDelayed({ if (!userQuit && !isFinishing) startSession() }, delay)
     }
@@ -416,8 +541,8 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     override fun onResume() {
         super.onResume()
         applyImmersive()
-        // 切后台超过 20 秒：连接大概率已被系统杀掉，主动重建，比等超时快
-        if (bgAt > 0 && System.currentTimeMillis() - bgAt > 20_000 && !userQuit && connecting == false && ds != null) {
+        refreshPeripherals()
+        if (bgAt > 0 && System.currentTimeMillis() - bgAt > 20_000 && !userQuit && !connecting && ds != null) {
             onDisconnected("从后台恢复")
         }
         bgAt = 0
@@ -425,7 +550,31 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     override fun onPause() {
         super.onPause()
+        releaseAllInputs()
+        if (::deskView.isInitialized && deskView.pointerCaptured) {
+            deskView.setPointerCaptureEnabled(false)
+        }
         bgAt = System.currentTimeMillis()
+    }
+
+    /** 释放所有按住的物理按键、粘滞修饰键与外接鼠标键，防止切后台/失焦粘键。 */
+    private fun releaseAllInputs() {
+        if (pressedPhysicalKeys.isNotEmpty()) {
+            for (vk in pressedPhysicalKeys.toList()) {
+                ds?.keyUp(vk)
+            }
+            pressedPhysicalKeys.clear()
+        }
+        releaseSticky()
+        if (::deskView.isInitialized) deskView.releaseAllMouseButtons()
+        if (leftLocked) {
+            leftLocked = false
+            if (::leftBtn.isInitialized) {
+                leftBtn.text = "左键"
+                leftBtn.setBackgroundColor(0x991B2233.toInt())
+            }
+        }
+        ds?.releaseAll()
     }
 
     // ============================ DeskView.Sink ============================
@@ -434,12 +583,20 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         ds?.mouseMove(x, y)
     }
 
+    override fun onRelMove(dx: Int, dy: Int) {
+        ds?.mouseMoveRel(dx, dy)
+    }
+
     override fun onButton(btn: Int, down: Boolean) {
         if (down) ds?.mouseDown(btn) else ds?.mouseUp(btn)
     }
 
     override fun onWheel(d: Int) {
         ds?.wheel(d)
+    }
+
+    override fun onWheelH(d: Int) {
+        ds?.wheelH(d)
     }
 
     // ============================ 快捷键面板 ============================
@@ -465,9 +622,9 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                 }
             }
 
-        // 第一排：粘滞修饰键（点击保持按下/抬起）
+        // 第一排：粘滞修饰键（用左修饰键 VK：同时兼容 Windows 与各版本 Linux X11 服务端）
         val rowMods = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for ((label, vk) in listOf("Win" to 0x5B, "Ctrl" to 0x11, "Alt" to 0x12, "Shift" to 0x10)) {
+        for ((label, vk) in listOf("Win" to 0x5B, "Ctrl" to 0xA2, "Alt" to 0xA4, "Shift" to 0xA0)) {
             val b = Button(this).apply {
                 text = label; textSize = 12f; isAllCaps = false; minWidth = 0; minimumWidth = 0
                 setPadding(pad / 2, 0, pad / 2, 0)
@@ -533,12 +690,12 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                 }
             }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(2, 2, 2, 2) })
         }
-        combo("Ctrl+C", 0x11, 0x43)
-        combo("Ctrl+V", 0x11, 0x56)
-        combo("Ctrl+S", 0x11, 0x53)
-        combo("Ctrl+Z", 0x11, 0x5A)
-        combo("Ctrl+A", 0x11, 0x41)
-        combo("Alt+F4", 0x12, 0x73)
+        combo("Ctrl+C", 0xA2, 0x43)
+        combo("Ctrl+V", 0xA2, 0x56)
+        combo("Ctrl+S", 0xA2, 0x53)
+        combo("Ctrl+Z", 0xA2, 0x5A)
+        combo("Ctrl+A", 0xA2, 0x41)
+        combo("Alt+F4", 0xA4, 0x73)
         panel.addView(rowCombo)
 
         // 释放修饰键
@@ -546,7 +703,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         rowRel.addView(Button(this).apply {
             text = "释放全部按键"; textSize = 12f; isAllCaps = false; minWidth = 0; minimumWidth = 0
             setBackgroundColor(0xFF2A1B22.toInt()); setTextColor(0xFFFFB4C0.toInt())
-            setOnClickListener { releaseSticky(); ds?.releaseAll() }
+            setOnClickListener { releaseAllInputs() }
         }, LinearLayout.LayoutParams(0, dp(44), 1f).apply { setMargins(2, 2, 2, 2) })
         panel.addView(rowRel)
 
@@ -567,6 +724,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     /** 全面屏沉浸：隐藏状态栏、导航栏、刘海，画面铺满整个屏幕。 */
     @SuppressLint("InlinedApi")
     private fun applyImmersive() {
+        @Suppress("DEPRECATION")
         window.decorView.systemUiVisibility = (View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
                 or View.SYSTEM_UI_FLAG_FULLSCREEN
                 or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
@@ -577,10 +735,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         window.setStatusBarColor(Color.TRANSPARENT)
         @Suppress("DEPRECATION")
         window.setNavigationBarColor(Color.TRANSPARENT)
-        // 真正铺满：旧版 FLAG 在部分 ROM 上内容仍会被导航栏挤进来
-        // （实测 ColorOS：窗口只有 2285/2400 宽，画面偏一侧、触控区少 115px）。
-        // setDecorFitsSystemWindows(false) 让内容延伸到系统栏下；刘海区也用起来。
-        if (android.os.Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30) {
             window.setDecorFitsSystemWindows(false)
             window.attributes.layoutInDisplayCutoutMode =
                 WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
@@ -589,7 +744,11 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) applyImmersive()
+        if (hasFocus) {
+            applyImmersive()
+        } else {
+            releaseAllInputs()
+        }
     }
 
     /** 用户有操作 → 工具栏显示并续命 3 秒。 */
@@ -605,19 +764,22 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         toolbar.postDelayed(r, 3000)
     }
 
-    /** 从屏幕顶部下滑 / 点顶部边缘 → 唤出工具栏。 */
+    /** 手指从屏幕顶部下滑 / 点顶部边缘 → 唤出工具栏（外接鼠标点击浏览器标签栏不误触，改由顶边悬停唤出）。 */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.y < 48 * resources.displayMetrics.density) {
-            pokeToolbar()
-        } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && ev.y < 24 * resources.displayMetrics.density) {
-            pokeToolbar()
+        val isMouse = ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
+            (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
+        if (!isMouse) {
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.y < 48 * resources.displayMetrics.density) {
+                pokeToolbar()
+            } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && ev.y < 24 * resources.displayMetrics.density) {
+                pokeToolbar()
+            }
         }
         return super.dispatchTouchEvent(ev)
     }
 
     // ============================ 鼠标模式悬浮键 ============================
 
-    /** 左键键：单击=按下并抬起；双击=锁定（再点解锁），锁定期间拖动光标 = 左键拖拽。 */
     private fun onLeftKey() {
         deskView.syncRemoteCursor()
         if (leftLocked) {
@@ -633,7 +795,6 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         pokeToolbar()
     }
 
-    /** 左键键长按 = 锁定（用于拖拽文件/窗口）。 */
     fun onLeftKeyLong() {
         if (leftLocked) return
         deskView.syncRemoteCursor()
@@ -644,13 +805,21 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         Toast.makeText(this, "左键已锁定，拖动光标即可拖拽；再点左键键解锁", Toast.LENGTH_SHORT).show()
     }
 
-    // ============================ 键盘 / 状态栏 ============================
+    // ============================ 键盘（软键盘 + 物理/蓝牙/OTG 键盘 + 鼠标侧键） ============================
 
-    private fun toggleKeyboard() {
+    private fun hideSoftKeyboard() {
         if (hiddenInput.visibility == View.VISIBLE) {
             val imm = getSystemService(INPUT_METHOD_SERVICE) as android.view.inputmethod.InputMethodManager
             imm.hideSoftInputFromWindow(hiddenInput.windowToken, 0)
             hiddenInput.clearFocus()
+            hiddenInput.visibility = View.GONE
+            deskView.requestFocus()
+        }
+    }
+
+    private fun toggleKeyboard() {
+        if (hiddenInput.visibility == View.VISIBLE) {
+            hideSoftKeyboard()
         } else {
             hiddenInput.visibility = View.VISIBLE
             hiddenInput.requestFocus()
@@ -659,39 +828,122 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         }
     }
 
-    /** 物理键盘（蓝牙键盘）：直接映射 VK。 */
+    private fun isMouseKeyEvent(ev: KeyEvent): Boolean {
+        if (ev.isFromSource(InputDevice.SOURCE_MOUSE)) return true
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            ev.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)) return true
+        val dev = ev.device ?: return false
+        return (dev.sources and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE &&
+            dev.keyboardType != InputDevice.KEYBOARD_TYPE_ALPHABETIC
+    }
+
+    private fun isExternalKeyboardEvent(ev: KeyEvent): Boolean {
+        if (ev.deviceId <= 0) return false
+        val dev = ev.device ?: return false
+        return !dev.isVirtual && dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
+    }
+
+    /** 物理键盘（蓝牙 / USB-OTG）+ 鼠标侧键（X1/X2）直通。 */
     override fun dispatchKeyEvent(ev: KeyEvent): Boolean {
-        val vk = Vk.fromKeyCode(ev.keyCode)
-        if (vk != null && ds != null) {
-            if (ev.action == KeyEvent.ACTION_DOWN) ds?.keyDown(vk)
-            else if (ev.action == KeyEvent.ACTION_UP) ds?.keyUp(vk)
-            if (ev.keyCode != KeyEvent.KEYCODE_BACK) return true
+        val s = ds
+        if (s != null) {
+            // 1) 外接鼠标产生的 KEYCODE_BACK / KEYCODE_FORWARD：
+            //    Android 在非锁鼠下常把鼠标后退侧键转成 KEYCODE_BACK、前进侧键转成 KEYCODE_FORWARD；
+            //    部分 ROM 右键也会附带合成 KEYCODE_BACK，用 lastRightClickAt 去重屏蔽。
+            if (isMouseKeyEvent(ev)) {
+                if (ev.keyCode == KeyEvent.KEYCODE_BACK) {
+                    if (deskView.pointerCaptured ||
+                        System.currentTimeMillis() - deskView.lastRightClickAt < 120L
+                    ) {
+                        return true
+                    }
+                    if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) s.mouseDown(4)
+                    else if (ev.action == KeyEvent.ACTION_UP) s.mouseUp(4)
+                    return true
+                }
+                if (ev.keyCode == KeyEvent.KEYCODE_FORWARD) {
+                    if (deskView.pointerCaptured) return true
+                    if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0) s.mouseDown(5)
+                    else if (ev.action == KeyEvent.ACTION_UP) s.mouseUp(5)
+                    return true
+                }
+            }
+
+            // 2) 物理键盘热键 Ctrl + Alt + Shift + G：切换指针捕获（锁鼠）
+            if (ev.action == KeyEvent.ACTION_DOWN && ev.repeatCount == 0 &&
+                ev.keyCode == KeyEvent.KEYCODE_G &&
+                ev.isCtrlPressed && ev.isAltPressed && ev.isShiftPressed &&
+                deskView.canCapturePointer()
+            ) {
+                releaseAllInputs()
+                deskView.setPointerCaptureEnabled(!deskView.pointerCaptured)
+                return true
+            }
+
+            // 3) 紧凑型蓝牙键盘在 Android 模式下左上角 Esc 常上报为 KEYCODE_BACK：映射为远端 Esc
+            if (ev.keyCode == KeyEvent.KEYCODE_BACK && isExternalKeyboardEvent(ev)) {
+                if (ev.action == KeyEvent.ACTION_DOWN) {
+                    pressedPhysicalKeys.add(0x1B)
+                    s.keyDown(0x1B)
+                } else if (ev.action == KeyEvent.ACTION_UP) {
+                    pressedPhysicalKeys.remove(0x1B)
+                    s.keyUp(0x1B)
+                }
+                return true
+            }
+
+            // 4) 常规物理/虚拟键码 → Windows VK
+            val vk = Vk.fromKeyCode(ev.keyCode)
+            if (vk != null) {
+                if (ev.action == KeyEvent.ACTION_DOWN) {
+                    if (ev.repeatCount > 0 && Vk.isModifier(vk)) return true
+                    pressedPhysicalKeys.add(vk)
+                    s.keyDown(vk)
+                } else if (ev.action == KeyEvent.ACTION_UP) {
+                    pressedPhysicalKeys.remove(vk)
+                    s.keyUp(vk)
+                }
+                return true
+            }
         }
         return super.dispatchKeyEvent(ev)
     }
 
-    private fun updateStatus() {
+    private fun updateStatus(force: Boolean = false) {
         val s = ds ?: return
         val now = System.currentTimeMillis()
         if (now - t0 >= 1000) {
             val dt = (now - t0) / 1000.0
-            val fps = (s.frames - framesAtT) / dt
+            lastFps = (s.frames - framesAtT) / dt
             framesAtT = s.frames
             t0 = now
-            statusText.text = "${s.w * s.scale}x${s.h * s.scale}  %.1f帧/s  %s".format(
-                fps, if (s.paused != null) "已暂停" else "")
+        } else if (!force) {
+            return
         }
+        statusText.text = "${s.w * s.scale}x${s.h * s.scale}  %.1f帧/s%s%s".format(
+            lastFps,
+            if (s.paused != null) " 已暂停" else "",
+            peripheralBadge()
+        )
     }
 
     private fun disconnect() {
         userQuit = true
         mainHandler.removeCallbacksAndMessages(null)
+        if (deskView.pointerCaptured) deskView.setPointerCaptureEnabled(false)
+        releaseAllInputs()
         try { ds?.close() } catch (_: Exception) {}
         try { client?.close() } catch (_: Exception) {}
         finish()
     }
 
+    @Suppress("DEPRECATION")
     override fun onBackPressed() {
+        // 锁鼠状态下按系统返回键：先解锁指针捕获，不直接退出会话
+        if (deskView.pointerCaptured) {
+            deskView.setPointerCaptureEnabled(false)
+            return
+        }
         if (System.currentTimeMillis() - backAt > 2000) {
             backAt = System.currentTimeMillis()
             Toast.makeText(this, "再按一次返回键断开", Toast.LENGTH_SHORT).show()
@@ -701,6 +953,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     }
 
     override fun onDestroy() {
+        try { inputManager?.unregisterInputDeviceListener(inputDeviceListener) } catch (_: Exception) {}
         try { ds?.close() } catch (_: Exception) {}
         try { client?.close() } catch (_: Exception) {}
         super.onDestroy()

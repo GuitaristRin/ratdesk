@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.15"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.16"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -1983,8 +1983,8 @@ if _DESKTOP_OK:
     class _INPUT(_ct.Structure):
         _fields_ = [("type", _wt.DWORD), ("u", _IU)]
 
-    # 这些 VK 需带 KEYEVENTF_EXTENDEDKEY
-    _EXT_KEYS = {33, 34, 35, 36, 37, 38, 39, 40, 44, 45, 46, 92, 111, 144, 165}
+    # 这些 VK 需带 KEYEVENTF_EXTENDEDKEY（含左右 Win、Menu、右 Ctrl/Alt、导航与小键盘 /）
+    _EXT_KEYS = {33, 34, 35, 36, 37, 38, 39, 40, 44, 45, 46, 91, 92, 93, 111, 144, 163, 165}
 
     # ---- 64 位下句柄/指针必须显式声明类型，否则会被截断成 32 位 ----
     _VP = _ct.c_void_p
@@ -1993,6 +1993,8 @@ if _DESKTOP_OK:
     _user32.GetDC.argtypes = [_VP]
     _user32.ReleaseDC.argtypes = [_VP, _VP]
     _user32.SendInput.argtypes = [_wt.UINT, _ct.c_void_p, _ct.c_int]
+    _user32.MapVirtualKeyW.restype = _wt.UINT
+    _user32.MapVirtualKeyW.argtypes = [_wt.UINT, _wt.UINT]
     _gdi32.CreateCompatibleDC.restype = _VP
     _gdi32.CreateCompatibleDC.argtypes = [_VP]
     _gdi32.CreateDIBSection.restype = _VP
@@ -2266,9 +2268,10 @@ if _DESKTOP_OK:
         flags = 0x0002 if up else 0
         if vk in _EXT_KEYS:
             flags |= 0x0001
+        scan = _user32.MapVirtualKeyW(vk, 0) & 0xFF
         inp = _INPUT()
         inp.type = 1
-        inp.u.ki = _KI(vk, 0, flags, 0, 0)
+        inp.u.ki = _KI(vk, scan, flags, 0, 0)
         if not _user32.SendInput(1, _ct.byref(inp), _ct.sizeof(_INPUT)):
             raise OSError("SendInput 失败")
 
@@ -2321,14 +2324,22 @@ if _DESKTOP_OK:
         finally:
             _dpi_aware_end(old)
 
+    def inject_move_rel(dx, dy):
+        """相对移动鼠标（外接鼠标指针捕获 / 游戏视角用；dx/dy 为相对位移）。"""
+        dx, dy = int(dx), int(dy)
+        if dx or dy:
+            inject_mouse(0x0001, dx, dy)             # MOUSEEVENTF_MOVE（无 ABSOLUTE = 相对）
+
     def inject_button(btn, down):
-        """btn: 1左 2右 3中 4X1 5X2。"""
+        """btn: 1左 2右 3中 4X1(后退) 5X2(前进)。"""
         btn = min(5, max(1, int(btn)))
         if btn <= 3:
             flags = (0x0002 if down else 0x0004) << ((btn - 1) * 2)
+            inject_mouse(flags, 0, 0)
         else:
-            flags = (0x0080 if down else 0x0100) << ((btn - 4) * 2)
-        inject_mouse(flags, 0, 0)
+            flags = 0x0080 if down else 0x0100       # MOUSEEVENTF_XDOWN / MOUSEEVENTF_XUP
+            data = 1 if btn == 4 else 2              # XBUTTON1 / XBUTTON2
+            inject_mouse(flags, 0, 0, data)
 
     def inject_wheel(d):
         """垂直滚轮，d>0 向上。"""
@@ -2422,12 +2433,23 @@ if _DESKTOP_OK:
         _fields_ = [("cbSize", _wt.DWORD), ("flags", _wt.DWORD),
                     ("hCursor", _VP), ("ptScreenPos", _wt.POINT)]
 
-    def cursor_shape():
+    def cursor_state():
+        """返回 (shape, x, y, visible)：物理桌面坐标，供相对鼠标模式渲染远端光标。"""
         ci = _CURSORINFO()
         ci.cbSize = _ct.sizeof(_CURSORINFO)
-        if not _user32.GetCursorInfo(_ct.byref(ci)):
-            return "arrow"
-        return _CURSOR_NAMES.get(ci.hCursor, "arrow")     # 程序自带光标按箭头处理
+        old = _dpi_aware_begin()
+        try:
+            ok = _user32.GetCursorInfo(_ct.byref(ci))
+        finally:
+            _dpi_aware_end(old)
+        if not ok:
+            return "arrow", 0, 0, True
+        return (_CURSOR_NAMES.get(ci.hCursor, "arrow"),     # 程序自带光标按箭头处理
+                int(ci.ptScreenPos.x), int(ci.ptScreenPos.y),
+                bool(ci.flags & 0x0001))                    # CURSOR_SHOWING
+
+    def cursor_shape():
+        return cursor_state()[0]
 
     # ---- 显示器枚举（多显示器支持） ----
     #
@@ -2761,7 +2783,8 @@ elif _X11_OK:
 
     # ---- 键盘映射：协议里键码统一用 Windows VK，注入前换算成 X keysym ----
     _VK_XK = {
-        8: 0xFF08, 9: 0xFF09, 13: 0xFF0D, 19: 0xFF13, 20: 0xFFE5, 27: 0xFF1B, 32: 0x20,
+        8: 0xFF08, 9: 0xFF09, 13: 0xFF0D, 16: 0xFFE1, 17: 0xFFE3, 18: 0xFFE9,
+        19: 0xFF13, 20: 0xFFE5, 27: 0xFF1B, 32: 0x20,
         33: 0xFF55, 34: 0xFF56, 35: 0xFF57, 36: 0xFF50,
         37: 0xFF51, 38: 0xFF52, 39: 0xFF53, 40: 0xFF54,
         44: 0xFF61, 45: 0xFF63, 46: 0xFFFF, 91: 0xFFEB, 92: 0xFFEC, 93: 0xFF67,
@@ -2769,8 +2792,10 @@ elif _X11_OK:
         144: 0xFF7F, 145: 0xFF14,
         160: 0xFFE1, 161: 0xFFE2, 162: 0xFFE3, 163: 0xFFE4,
         164: 0xFFE9, 165: 0xFFEA,
+        173: 0x1008FF12, 174: 0x1008FF11, 175: 0x1008FF13,
+        176: 0x1008FF17, 177: 0x1008FF16, 178: 0x1008FF15, 179: 0x1008FF14,
         186: 0x3B, 187: 0x3D, 188: 0x2C, 189: 0x2D, 190: 0x2E, 191: 0x2F,
-        192: 0x60, 219: 0x5B, 220: 0x5C, 221: 0x5D, 222: 0x27,
+        192: 0x60, 219: 0x5B, 220: 0x5C, 221: 0x5D, 222: 0x27, 226: 0x3C,
     }
     for _i in range(10):
         _VK_XK[0x30 + _i] = 0x30 + _i              # 主键盘数字
@@ -2782,6 +2807,7 @@ elif _X11_OK:
 
     _xtst = _ct.CDLL("libXtst.so.6")
     _xtst.XTestFakeMotionEvent.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_int, _ct.c_ulong]
+    _xtst.XTestFakeRelativeMotionEvent.argtypes = [_ct.c_void_p, _ct.c_int, _ct.c_int, _ct.c_ulong]
     _xtst.XTestFakeKeyEvent.argtypes = [_ct.c_void_p, _ct.c_uint, _ct.c_bool, _ct.c_ulong]
     _xtst.XTestFakeButtonEvent.argtypes = [_ct.c_void_p, _ct.c_uint, _ct.c_bool, _ct.c_ulong]
 
@@ -3116,9 +3142,22 @@ elif _X11_OK:
         _xtst.XTestFakeMotionEvent(dpy, -1, int(vx), int(vy), 0)
         _x11.XFlush(dpy)
 
+    def inject_move_rel(dx, dy):
+        dx, dy = int(dx), int(dy)
+        if dx or dy:
+            dpy = _inject_dpy()
+            _xtst.XTestFakeRelativeMotionEvent(dpy, dx, dy, 0)
+            _x11.XFlush(dpy)
+
+    # 协议按钮号(1左 2右 3中 4X1后退 5X2前进) → X11 按钮号(1左 2中 3右 8后退 9前进)
+    _X11_BTN = {1: 1, 2: 3, 3: 2, 4: 8, 5: 9}
+
     def inject_button(btn, down):
+        xb = _X11_BTN.get(int(btn))
+        if not xb:
+            return
         dpy = _inject_dpy()
-        _xtst.XTestFakeButtonEvent(dpy, min(5, max(1, int(btn))), bool(down), 0)
+        _xtst.XTestFakeButtonEvent(dpy, xb, bool(down), 0)
         _x11.XFlush(dpy)
 
     def inject_wheel(d):
@@ -3170,6 +3209,10 @@ elif _X11_OK:
 
     def cursor_shape():
         return "arrow"
+
+    def cursor_state():
+        cx, cy = cursor_pos()
+        return "arrow", cx, cy, True
 
     # ---- 剪贴板：优先 xclip/xsel，Wayland 会话用 wl-clipboard ----
     def clip_get_text():
@@ -3604,14 +3647,21 @@ def desktop_stream_loop(tls, rec):
                 rects = [(0, 0, sw, sh)]
             else:
                 rects = _changed_rects(cur, prev, sw, sh)
-            # 顺带捎带光标形状与远端剪贴板变化（走同一条连接，JSON 消息）
+            # 顺带捎带光标形状/位置/可见性与远端剪贴板变化（走同一条连接，JSON 消息）
             now = time.perf_counter()
-            if now - t_shape > 0.1:
+            if now - t_shape > 0.033:
                 t_shape = now
-                shp = cursor_shape()
-                if shp != cur_shape:
-                    cur_shape = shp
-                    send_msg(tls, {"op": "cursor", "shape": shp})
+                shp, cx, cy, vis = cursor_state()
+                in_mon = (m["x"] <= cx < m["x"] + m["w"]
+                          and m["y"] <= cy < m["y"] + m["h"])
+                cfx = max(0, min(sw - 1, (cx - m["x"]) // scale))
+                cfy = max(0, min(sh - 1, (cy - m["y"]) // scale))
+                cvis = bool(vis and in_mon)
+                cinfo = (shp, cfx, cfy, cvis)
+                if cinfo != cur_shape:
+                    cur_shape = cinfo
+                    send_msg(tls, {"op": "cursor", "shape": shp,
+                                   "x": cfx, "y": cfy, "vis": cvis})
             if now - t_clip > 0.5 and rec.get("clip_sync") and not SERVER_RO:
                 t_clip = now
                 txt = clip_get_text()
@@ -3761,7 +3811,7 @@ def desktop_input_loop(tls, rec):
                 continue
             if rec.get("ro"):
                 continue
-            if rec.get("paused") and op in ("mm", "md", "mu", "wh", "whh", "kd", "ku"):
+            if rec.get("paused") and op in ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku"):
                 continue        # 画面暂停时看不到远端，注入键鼠等于盲操作，屏蔽掉
             try:
                 if op == "mm":
@@ -3780,6 +3830,11 @@ def desktop_input_loop(tls, rec):
                     vx = min(max(vx, mon["x"]), mon["x"] + mon["w"] - 1)   # 夹在当前屏内
                     vy = min(max(vy, mon["y"]), mon["y"] + mon["h"] - 1)
                     inject_move_abs(vx, vy)
+                elif op == "mr":        # 相对鼠标位移（外接鼠标指针捕获 / 游戏视角）
+                    dx = int(m.get("dx") or 0)
+                    dy = int(m.get("dy") or 0)
+                    if dx or dy:
+                        inject_move_rel(dx, dy)
                 elif op in ("md", "mu"):
                     inject_button(int(m.get("btn") or 1), op == "md")
                 elif op == "wh":
@@ -4946,7 +5001,7 @@ class DesktopSession:
     只把 dirty 矩形从缓冲搬到显示面（GDI DIB 或 Tk 图像）。
     """
 
-    INPUT_OPS = ("mm", "md", "mu", "wh", "whh", "kd", "ku")
+    INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
         r = cli.call("desktop_begin", quality=quality)
@@ -5116,14 +5171,30 @@ class DesktopSession:
                 except queue.Empty:
                     break
             out = []
-            for i, m in enumerate(batch):
+            i = 0
+            while i < len(batch):
+                m = batch[i]
                 if m.get("op") == "mm":
                     j = i + 1
                     while j < len(batch) and batch[j].get("op") == "mm":
                         j += 1
-                    if j > i + 1:             # 后面还有更新的鼠标位置，这条作废
-                        continue
+                    out.append(batch[j - 1])      # 连续绝对移动只留最新位置
+                    i = j
+                    continue
+                if m.get("op") == "mr":
+                    dx = int(m.get("dx") or 0)
+                    dy = int(m.get("dy") or 0)
+                    j = i + 1
+                    while j < len(batch) and batch[j].get("op") == "mr":
+                        dx += int(batch[j].get("dx") or 0)
+                        dy += int(batch[j].get("dy") or 0)
+                        j += 1
+                    if dx or dy:
+                        out.append({"op": "mr", "dx": dx, "dy": dy})
+                    i = j
+                    continue
                 out.append(m)
+                i += 1
             try:
                 for m in out:
                     send_msg(self.s_in, m)
@@ -8053,6 +8124,8 @@ def gui_main():
             holder.bind("<Motion>", on_motion)
             holder.bind("<ButtonPress-1>", lambda e: on_button(e, True))
             holder.bind("<ButtonRelease-1>", lambda e: on_button(e, False))
+            holder.bind("<ButtonPress-2>", lambda e: on_button(e, True))
+            holder.bind("<ButtonRelease-2>", lambda e: on_button(e, False))
             holder.bind("<ButtonPress-3>", lambda e: on_button(e, True))
             holder.bind("<ButtonRelease-3>", lambda e: on_button(e, False))
             holder.bind("<MouseWheel>", on_wheel)
