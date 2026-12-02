@@ -5,11 +5,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use ratdesk_proto::msg::DataHello;
+use ratdesk_proto::{PROTO_VER, auth, hex, wire};
+use serde_json::{Map, Value};
+
 use crate::clock::Clock;
+use crate::data;
 use crate::desktop::DesktopRegistry;
 use crate::fs::Fs;
 use crate::lockout::Lockout;
+use crate::ops;
 use crate::platform::Platform;
+use crate::session::Session;
 use crate::tokens::Tokens;
 
 /// 一条已建立（TLS 已握手）的连接。net 为 TLS 流实现它，测试为内存管道实现它。
@@ -54,5 +61,127 @@ impl std::fmt::Debug for ServerCtx {
 /// 首条消息含 `op` → 控制连接（必须是 `auth1`）；否则 → 数据连接，交给 [`crate::data::handle`]。
 /// 出错只记日志、关闭连接，不向上抛。
 pub fn handle_connection(ctx: &ServerCtx, conn: &mut dyn Conn, peer: &str) {
-    unimplemented!("WP2：参 spec §3、§4")
+    if let Err(error) = handle_inner(ctx, conn, peer) {
+        eprintln!("连接 {peer} 结束: {error}");
+    }
+}
+
+fn handle_inner(ctx: &ServerCtx, conn: &mut dyn Conn, peer: &str) -> ratdesk_proto::Result<()> {
+    conn.set_timeout(Some(Duration::from_secs(30)))?;
+    let first = wire::read_json(conn)?;
+    if first.contains_key("op") {
+        control(ctx, conn, peer, first)
+    } else {
+        let hello: DataHello = serde_json::from_value(Value::Object(first))?;
+        data::handle(ctx, conn, peer, hello);
+        Ok(())
+    }
+}
+
+fn control(
+    ctx: &ServerCtx,
+    conn: &mut dyn Conn,
+    peer: &str,
+    first: Map<String, Value>,
+) -> ratdesk_proto::Result<()> {
+    if first.get("op").and_then(Value::as_str) != Some("auth1") {
+        return Ok(());
+    }
+    let now = ctx.clock.now();
+    if !ctx.lockout.allowed(peer, now) {
+        return send(conn, error("失败次数过多，已临时锁定 30s"));
+    }
+
+    let nc = hex::decode(first.get("nc").and_then(Value::as_str).unwrap_or("")).unwrap_or_default();
+    let client_ver =
+        u32::try_from(first.get("ver").and_then(Value::as_u64).unwrap_or(0)).unwrap_or(0);
+    if client_ver != PROTO_VER {
+        return send(
+            conn,
+            error(format!(
+                "控制端协议版本 v{client_ver} 与服务端 v{PROTO_VER} 不一致，请把两端都更新为同一个版本"
+            )),
+        );
+    }
+
+    let mut salt = [0u8; auth::NONCE_LEN];
+    getrandom::fill(&mut salt).map_err(|_| ratdesk_proto::ProtoError::Malformed("随机数不可用"))?;
+    let mut hello = ok();
+    hello.insert("salt".into(), hex::encode(&salt).into());
+    hello.insert("ver".into(), PROTO_VER.into());
+    send(conn, hello)?;
+
+    let second = wire::read_json(conn)?;
+    if second.get("op").and_then(Value::as_str) != Some("auth2") {
+        return Ok(());
+    }
+    let key = auth::derive_key(&ctx.config.password, &salt);
+    let expected = auth::proof_client(&key, &nc, &salt);
+    let got = second.get("proof").and_then(Value::as_str).unwrap_or("");
+    if !auth::proof_eq(&expected, got) {
+        ctx.lockout.record_failure(peer, ctx.clock.now());
+        std::thread::sleep(Duration::from_millis(600));
+        return send(conn, error("密码错误"));
+    }
+
+    let mut session = Session::new(ctx.config.root.clone(), ctx.process_cwd.clone());
+    let mut authenticated = ok();
+    authenticated.insert("proof".into(), auth::proof_server(&key, &salt, &nc).into());
+    authenticated.insert("host".into(), host_name().into());
+    authenticated.insert("user".into(), user_name().into());
+    authenticated.insert(
+        "cwd".into(),
+        session.cwd.to_string_lossy().into_owned().into(),
+    );
+    authenticated.insert("ver".into(), PROTO_VER.into());
+    authenticated.insert("app".into(), ctx.config.app_version.clone().into());
+    send(conn, authenticated)?;
+
+    conn.set_timeout(Some(Duration::from_secs(1800)))?;
+    loop {
+        let message = wire::read_json(conn)?;
+        let op = message
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if op == "auth1" || op == "auth2" {
+            continue;
+        }
+        if op == "bye" {
+            send(conn, ok())?;
+            return Ok(());
+        }
+        let response = ops::dispatch(ctx, &mut session, &op, &message);
+        wire::write_json(conn, &response)?;
+    }
+}
+
+fn send(conn: &mut dyn Conn, message: Map<String, Value>) -> ratdesk_proto::Result<()> {
+    wire::write_json(conn, &message)
+}
+
+fn ok() -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("ok".into(), Value::Bool(true));
+    out
+}
+
+fn error(message: impl Into<String>) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("ok".into(), Value::Bool(false));
+    out.insert("error".into(), message.into().into());
+    out
+}
+
+pub(crate) fn host_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| "unknown".into())
+}
+
+pub(crate) fn user_name() -> String {
+    std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| "unknown".into())
 }

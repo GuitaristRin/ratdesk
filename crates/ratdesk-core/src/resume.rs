@@ -16,5 +16,7 @@ pub struct Sidecar {
 
 /// `<path>.lpart`。
 pub fn sidecar_path(target: &Path) -> PathBuf {
-    unimplemented!("WP2：参 spec §4.6")
+    let mut name = target.as_os_str().to_os_string();
+    name.push(".lpart");
+    PathBuf::from(name)
 }

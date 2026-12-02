@@ -56,11 +56,30 @@ pub struct Tokens {
 impl Tokens {
     /// 登记一条工作，返回新令牌；顺带清掉已过期的令牌。
     pub fn issue(&self, rec: TokenRec, now: Duration) -> String {
-        unimplemented!("WP2：参 py:524")
+        let mut raw = [0u8; 32];
+        getrandom::fill(&mut raw).expect("系统随机数不可用");
+        let token = ratdesk_proto::hex::encode(&raw);
+        let mut map = self.lock();
+        map.retain(|_, (_, expires)| *expires > now);
+        map.insert(token.clone(), (Arc::new(rec), now + TOKEN_TTL));
+        token
     }
 
     /// 查令牌；有效则续期并返回，过期或不存在返回 `None`。
     pub fn get(&self, token: &str, now: Duration) -> Option<Arc<TokenRec>> {
-        unimplemented!("WP2：参 py:534")
+        let mut map = self.lock();
+        let (rec, expires) = map.get(token).cloned()?;
+        if expires < now {
+            map.remove(token);
+            return None;
+        }
+        map.insert(token.to_owned(), (rec.clone(), now + TOKEN_TTL));
+        Some(rec)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Arc<TokenRec>, Duration)>> {
+        self.map
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }

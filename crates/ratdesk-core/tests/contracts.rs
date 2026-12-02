@@ -29,7 +29,6 @@ fn sidecar_format_matches_python() {
 }
 
 #[test]
-#[ignore = "WP2 未实现"]
 fn sidecar_path_appends_lpart() {
     assert_eq!(
         sidecar_path(Path::new("d/a.zip")),
@@ -38,7 +37,6 @@ fn sidecar_path_appends_lpart() {
 }
 
 #[test]
-#[ignore = "WP2 未实现"]
 fn lockout_after_eight_failures() {
     let l = Lockout::default();
     let t0 = Duration::from_secs(100);
@@ -53,7 +51,6 @@ fn lockout_after_eight_failures() {
 }
 
 #[test]
-#[ignore = "WP2 未实现"]
 fn tokens_renew_on_use_and_expire() {
     let t = Tokens::default();
     let tok = t.issue(
@@ -76,7 +73,6 @@ fn tokens_renew_on_use_and_expire() {
 }
 
 #[test]
-#[ignore = "WP4 未实现"]
 fn max_scale_rule() {
     let m = |w| {
         vec![Monitor {

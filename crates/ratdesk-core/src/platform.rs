@@ -120,6 +120,14 @@ impl fmt::Debug for Platform {
 impl Platform {
     /// 按实际具备的能力生成 `caps`（spec §4.4），不夸大。
     pub fn caps(&self) -> Caps {
-        unimplemented!("WP2：按字段是否为 Some 生成 caps")
+        let desktop = self.capturer.is_some();
+        Caps {
+            platform: self.name.to_owned(),
+            desktop,
+            screen: desktop,
+            exec: true,
+            clip: self.clipboard.is_some(),
+            msg: desktop,
+        }
     }
 }

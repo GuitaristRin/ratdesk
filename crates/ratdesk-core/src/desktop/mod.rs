@@ -50,10 +50,22 @@ pub struct DesktopRegistry {
 impl DesktopRegistry {
     /// 占一个名额；满了返回 `false`。
     pub fn acquire(&self) -> bool {
-        unimplemented!("WP4：参 py:550")
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if *running >= MAX_STREAMS {
+            return false;
+        }
+        *running += 1;
+        true
     }
 
     pub fn release(&self) {
-        unimplemented!("WP4：参 py:558")
+        let mut running = self
+            .running
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *running = running.saturating_sub(1);
     }
 }
