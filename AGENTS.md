@@ -16,6 +16,8 @@
 - **线路协议**：[spec/protocol.md](spec/protocol.md)。各端不共享实现，只共享 spec；改协议先改 spec。
 - **参考实现**：`pc/ratdesk.py`。Rust 重写达到等价之前，它是行为真值，不删、不改。
 - **在途任务**：[docs/proposed/](docs/proposed/)。
+- **黄金向量**：`spec/vectors/v2.json`，由 `python -I spec/vectors/gen_vectors.py` 从 `ratdesk.py` 生成。
+  这是只读夹具：测试红了只修实现，不改向量；向量错了先改 spec 或生成脚本，再重新生成。
 
 ## 兼容底线
 
