@@ -432,6 +432,8 @@ name = "ratdesk-platform"
 version = "0.1.0"
 dependencies = [
  "ratdesk-core",
+ "ratdesk-proto",
+ "serde_json",
 ]
 
 [[package]]
