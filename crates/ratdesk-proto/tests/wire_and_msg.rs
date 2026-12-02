@@ -68,7 +68,6 @@ fn relay_hello_serializes_role_lowercase() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn quality_lenient() {
     assert_eq!(Quality::parse_lenient(Some("eco")), Quality::Eco);
     assert_eq!(Quality::parse_lenient(Some("ultra")), Quality::Auto);
@@ -76,7 +75,6 @@ fn quality_lenient() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn packet_roundtrip_empty_and_limits() {
     let mut buf = Vec::new();
     wire::write_packet(&mut buf, b"").unwrap();
@@ -100,7 +98,6 @@ fn packet_roundtrip_empty_and_limits() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn json_keeps_utf8_unescaped() {
     let mut buf = Vec::new();
     wire::write_json(&mut buf, &serde_json::json!({"text": "强密码"})).unwrap();
@@ -113,7 +110,6 @@ fn json_keeps_utf8_unescaped() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn batch_entries_roundtrip_and_rel_rules() {
     let mut buf = Vec::new();
     batch::write_entry_header(&mut buf, "a/中.txt", 3).unwrap();
@@ -131,7 +127,6 @@ fn batch_entries_roundtrip_and_rel_rules() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn relay_line_reads_byte_by_byte() {
     // 换行之后是 TLS 流，read_line 不能多读
     let data = b"{\"ok\":true}\n\x16\x03\x01";

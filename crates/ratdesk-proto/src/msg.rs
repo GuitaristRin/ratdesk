@@ -56,7 +56,13 @@ pub enum Quality {
 impl Quality {
     /// 宽松解析：未知或缺失一律 `Auto`（spec §6.1）。
     pub fn parse_lenient(s: Option<&str>) -> Self {
-        unimplemented!("WP1：参 spec §6.1")
+        match s {
+            Some("auto") => Self::Auto,
+            Some("fluent") => Self::Fluent,
+            Some("hd") => Self::Hd,
+            Some("eco") => Self::Eco,
+            _ => Self::Auto,
+        }
     }
 }
 

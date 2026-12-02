@@ -69,7 +69,6 @@ fn vectors_match_proto_ver() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn auth_key_and_proofs() {
     for c in vectors()["auth"].as_array().unwrap() {
         assert_eq!(u(c, "iters"), u64::from(auth::PBKDF_ITERS));
@@ -93,7 +92,6 @@ fn auth_key_and_proofs() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn relay_auth_digests() {
     for c in vectors()["relay_auth"].as_array().unwrap() {
         let pw = c["password"].as_str();
@@ -105,7 +103,6 @@ fn relay_auth_digests() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn ident_from_fingerprint() {
     for c in vectors()["ident_from_fp"].as_array().unwrap() {
         assert_eq!(auth::ident_from_fp(s(c, "fp")), s(c, "id"));
@@ -113,7 +110,6 @@ fn ident_from_fingerprint() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn split_ranges_and_auto_streams() {
     let v = vectors();
     for c in v["split_ranges"].as_array().unwrap() {
@@ -159,7 +155,6 @@ fn decode_python_wire(wire_bytes: &[u8]) -> (FrameHeader, Vec<u8>, Vec<Vec<u8>>)
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn frames_decode_python_wire() {
     for f in vectors()["frames"].as_array().unwrap() {
         let (hdr, raw, _) = decode_python_wire(&b64(s(f, "wire_b64")));
@@ -186,7 +181,6 @@ fn frames_decode_python_wire() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn frames_encode_roundtrip() {
     for f in vectors()["frames"].as_array().unwrap() {
         let (hdr, raw, py_chunks) = decode_python_wire(&b64(s(f, "wire_b64")));
@@ -211,7 +205,6 @@ fn frames_encode_roundtrip() {
 }
 
 #[test]
-#[ignore = "WP1 未实现"]
 fn apply_and_extract_rects_roundtrip() {
     let (sw, sh) = (16u16, 8u16);
     let mut buf = vec![0u8; usize::from(sw) * usize::from(sh) * desktop::BPP];

@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Result;
+use crate::{ProtoError, Result};
 
 /// 单行上限（spec §7）。
 pub const LINE_MAX: usize = 64 * 1024;
@@ -48,10 +48,34 @@ pub struct Reply {
 /// 逐字节读到 `\n`（不含），超过 [`LINE_MAX`] 报错。
 /// 必须逐字节读：换行之后的字节属于随后的 TLS 流，不能被缓冲吞掉。
 pub fn read_line<R: Read>(r: &mut R) -> Result<String> {
-    unimplemented!("WP1：参 spec §7")
+    let mut buf = Vec::new();
+    loop {
+        if buf.len() >= LINE_MAX {
+            return Err(ProtoError::TooLarge {
+                len: (buf.len() + 1) as u64,
+                max: LINE_MAX as u64,
+            });
+        }
+        let mut byte = [0u8; 1];
+        r.read_exact(&mut byte)?;
+        if byte[0] == b'\n' {
+            break;
+        }
+        buf.push(byte[0]);
+    }
+    String::from_utf8(buf).map_err(|_| ProtoError::Malformed("中继握手不是 UTF-8"))
 }
 
 /// 写一行 JSON + `\n`。
 pub fn write_line<W: Write, T: Serialize>(w: &mut W, msg: &T) -> Result<()> {
-    unimplemented!("WP1：参 spec §7")
+    let mut line = serde_json::to_vec(msg)?;
+    if line.len() >= LINE_MAX {
+        return Err(ProtoError::TooLarge {
+            len: line.len() as u64,
+            max: LINE_MAX as u64,
+        });
+    }
+    line.push(b'\n');
+    w.write_all(&line)?;
+    Ok(())
 }
