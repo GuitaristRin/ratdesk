@@ -89,6 +89,14 @@ try {
   assert.equal(await page.getByText('未启动', { exact: true }).count(), 1)
   await page.getByRole('button', { name: '启动共享' }).click()
   await page.getByText('运行中', { exact: true }).waitFor()
+  await page.getByText('等待远端连接', { exact: true }).waitFor()
+  await page.getByText('未启用中继（使用 IP 直连）', { exact: true }).waitFor()
+  bridge.setShareActivity(0, 'auth_failed')
+  await page.getByText('等待远端连接 · 密码错误', { exact: true }).waitFor()
+  bridge.setShareActivity(1, 'connected')
+  await page.getByText('已认证连接 · 1', { exact: true }).waitFor()
+  bridge.setShareActivity(0, 'disconnected')
+  await page.getByText('等待远端连接', { exact: true }).waitFor()
   await page.getByText('192.0.2.10', { exact: true }).waitFor()
   assert.equal(await page.locator('.share-primary-ip').textContent(), '192.0.2.10')
   const primaryCopy = page.locator('.share-primary-copy')
@@ -121,7 +129,19 @@ try {
   await secretCopy.locator('.copy-feedback-label').getByText('已复制', { exact: true }).waitFor()
   assert.equal(await page.evaluate(() => window.__copiedValues.at(-1)), 'TEST_FIXTURE_ONLY')
   await page.setViewportSize({ width: 390, height: 620 })
-  assert.equal(await page.locator('.share-secret').evaluate(el => el.scrollWidth <= el.clientWidth + 1), true)
+  // Resize acknowledgement can precede the media-query layout pass. Observe the
+  // actual compact sidebar and content geometry, not a fixed sleep.
+  await page.waitForFunction(() => matchMedia('(max-width: 520px)').matches &&
+    getComputedStyle(document.querySelector('.app-shell')).gridTemplateColumns.startsWith('66px ') &&
+    document.querySelector('.share-secret').parentElement.clientWidth >= 250, undefined, { timeout: 3000 })
+  const narrowSecret = await page.locator('.share-secret').evaluate(el => ({
+    width: el.clientWidth, scroll: el.scrollWidth,
+    children: [...el.children].map(child => ({ tag: child.tagName, class: child.className,
+      width: child.clientWidth, scroll: child.scrollWidth, left: child.getBoundingClientRect().left - el.getBoundingClientRect().left,
+      right: child.getBoundingClientRect().right - el.getBoundingClientRect().left })),
+    parentWidth: el.parentElement.clientWidth
+  }))
+  assert.ok(narrowSecret.scroll <= narrowSecret.width + 1, JSON.stringify(narrowSecret))
   await page.screenshot({ path: resolve(output, 'desktop-copy-feedback-390x620.png'), animations: 'allow' })
   await page.setViewportSize({ width: 940, height: 620 })
   await page.evaluate(() => window.__copyFailure = true)
@@ -131,7 +151,8 @@ try {
   await page.evaluate(() => window.__copyFailure = false)
   await page.getByRole('button', { name: '停止共享' }).click()
   await page.getByText('未启动', { exact: true }).waitFor()
-  assert.equal(await page.getByLabel('连接密码', { exact: true }).count(), 0)
+  assert.equal(await page.locator('.share-secret').count(), 0)
+  assert.equal(await page.locator('.share-custom-password').inputValue(), '')
   assert.equal(await page.getByText('打开原生窗口').count(), 0)
   await page.screenshot({ path: resolve(output, 'desktop-share-940x620.png'), animations: 'disabled' })
   await page.getByRole('button', { name: '设置', exact: true }).click()

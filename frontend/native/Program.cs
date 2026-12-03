@@ -35,16 +35,24 @@ internal sealed class RatDeskWindow : Form
             pending.delete(data.id); clearTimeout(item.timer);
             if (data.ok) item.resolve(data.result); else item.reject(data.error);
           });
-          const invoke = (method, payload) => new Promise((resolve, reject) => {
+          const invoke = (method, payload, additional = null) => new Promise((resolve, reject) => {
             const id = ++serial;
-            const timer = setTimeout(() => { pending.delete(id); reject('storage'); }, method === 'share' ? 26000 : 15000);
+            const timer = setTimeout(() => { pending.delete(id); reject('storage'); }, method === 'session' ? (['speed','upload','upload_folder','upload_drop','download'].includes(payload?.op) ? 610000 : 95000) : method === 'share' ? 26000 : 15000);
             pending.set(id, {resolve, reject, timer});
-            window.chrome.webview.postMessage({id, method, payload});
+            try {
+              if (additional) window.chrome.webview.postMessageWithAdditionalObjects({id,method,payload}, additional);
+              else window.chrome.webview.postMessage({id, method, payload});
+            } catch (err) { pending.delete(id); clearTimeout(timer); reject(err); }
           });
           Object.defineProperty(window, '__RATDESK_LOCAL_BRIDGE__', {
             value: Object.freeze({
               request: payload => invoke('hostbook', payload),
               share: payload => invoke('share', payload),
+              session: payload => payload?.op === 'upload_drop'
+                ? (typeof chrome.webview.postMessageWithAdditionalObjects === 'function' && payload.files?.length
+                  ? invoke('session', {op:'upload_drop'}, payload.files)
+                  : Promise.resolve({ok:false,error:'unsupported'}))
+                : invoke('session', payload),
               openRepository: () => invoke('open_repository', null),
             }), configurable: false, writable: false
           });
@@ -67,13 +75,13 @@ internal sealed class RatDeskWindow : Form
           const rows = () => Array.from(document.querySelectorAll('.device-row'));
           const hasRow = name => rows().some(el => el.textContent.includes(name));
           let nativeMotion = 'not-run';
-          const report = (ok) => chrome.webview.postMessage({method:'self-test',ok,nativeMotion});
+          const report = (ok, failure='') => chrome.webview.postMessage({method:'self-test',ok,nativeMotion,failure});
           window.addEventListener('DOMContentLoaded', async () => {
             try {
               await waitFor(() => hasRow('Desktop') && !document.querySelector('.add-button')?.disabled);
               if (document.body.innerText.includes('TEST_ONLY')) throw Error('credential leak');
-              if (document.querySelector('.sidebar-footer') || Object.keys(window.__RATDESK_LOCAL_BRIDGE__).sort().join(',') !== 'openRepository,request,share') throw Error('legacy renderer entry');
-              if (!document.querySelector('.dock-toggle').disabled) throw Error('unwired session enabled');
+              if (document.querySelector('.sidebar-footer') || Object.keys(window.__RATDESK_LOCAL_BRIDGE__).sort().join(',') !== 'openRepository,request,session,share') throw Error('legacy renderer entry');
+              if (document.querySelector('.dock-toggle').disabled) throw Error('native session unavailable');
               await new Promise((resolve,reject) => {
                 const timer = setTimeout(() => { chrome.webview.removeEventListener('message', handler); reject(Error('IPC test timeout')); }, 4000);
                 function handler({data}) {
@@ -97,6 +105,8 @@ internal sealed class RatDeskWindow : Form
               document.querySelector('.share-status .dock-toggle').click();
               await waitFor(() => document.querySelector('.connection-status strong')?.textContent === '运行中', 24000);
               if (document.querySelector('.share-primary-ip')?.textContent?.trim() !== '127.0.0.1') throw Error('share readiness');
+              await waitFor(() => document.querySelector('.share-activity')?.textContent?.includes('等待远端连接'));
+              if (!document.querySelector('.share-id')?.textContent?.includes('未启用中继')) throw Error('relay status');
               const secret = document.querySelector('.share-secret input');
               if (!secret || secret.type !== 'password' || secret.value.length !== 24) throw Error('ephemeral password missing');
               if (getComputedStyle(document.querySelector('.share-status .dock-toggle')).borderRadius !== '50%') throw Error('sharing button shape');
@@ -117,7 +127,7 @@ internal sealed class RatDeskWindow : Form
               if (clipboardFixture !== expectedSecret || !document.querySelector('.share-secret .copy-feedback-label')) throw Error('password copy feedback');
               clipboardFixture = '';
               await new Promise((resolve,reject) => {
-                const timer = setTimeout(() => { chrome.webview.removeEventListener('message', handler); reject(Error('share capture timeout')); }, 5000);
+                const timer = setTimeout(() => { chrome.webview.removeEventListener('message', handler); reject(Error('share capture timeout')); }, 12000);
                 function handler({data}) {
                   if (!data?.shareReferenceCaptured) return;
                   clearTimeout(timer); chrome.webview.removeEventListener('message', handler); resolve();
@@ -125,12 +135,56 @@ internal sealed class RatDeskWindow : Form
                 chrome.webview.addEventListener('message', handler);
                 chrome.webview.postMessage({method:'self-test-share-reference'});
               });
+              // Exercise the actual Vue dialog and the real controller subprocess against owned loopback.
+              const hostbook=window.__RATDESK_LOCAL_BRIDGE__.request;
+              const before=await hostbook({op:'list'});
+              const added=await hostbook({op:'add',revision:before.snapshot.revision,draft:{name:'Native loopback',platform:'windows',mode:'direct',host:'127.0.0.1',port:state.state.port,relay:'',ident:''}});
+              if(!added.ok) throw Error('loopback hostbook add');
+              document.querySelector('.nav-item[aria-label="设备"]').click();
+              window.dispatchEvent(new Event('focus'));
+              await waitFor(()=>hasRow('Native loopback'));
+              await waitFor(()=>!document.querySelector('.connection-status .dock-toggle')?.disabled);
+              rows().find(x=>x.textContent.includes('Native loopback')).click();
+              await waitFor(()=>document.querySelector('.connect-dialog[open]'));
+              const connectPassword=document.querySelector('#connect-password');
+              connectPassword.value=expectedSecret; connectPassword.dispatchEvent(new Event('input',{bubbles:true}));
+              document.querySelector('.connect-dialog form').requestSubmit();
+              await waitFor(()=>document.querySelector('.connection-status strong')?.textContent==='已连接' && !document.querySelector('.connect-dialog[open]'),12000);
+              const connectedStatus=await window.__RATDESK_LOCAL_BRIDGE__.session({op:'status'});
+              if(connectedStatus.state?.caps?.desktop !== false){
+                // Viewer must open automatically; the test host blocks actual local screen capture.
+                await waitFor(()=>document.querySelector('.remote-dialog[open] .remote-desktop-view'));
+                await waitFor(()=>document.querySelector('.remote-dialog[open] .remote-error'));
+                document.querySelector('.remote-dialog .remote-panel-header button').click();
+                await waitFor(()=>!document.querySelector('.remote-dialog[open]'));
+                rows().find(x=>x.textContent.includes('Native loopback')).click();
+                await waitFor(()=>document.querySelector('.remote-dialog[open] .remote-desktop-view'));
+                document.querySelector('.remote-dialog .remote-panel-header button').click();
+                await waitFor(()=>!document.querySelector('.remote-dialog[open]'));
+              }
+              const infoButton=[...document.querySelectorAll('.mock-action')].find(x=>x.textContent.includes('系统信息'));
+              if(!infoButton||infoButton.disabled)throw Error('connected actions disabled');
+              infoButton.click();
+              await waitFor(()=>document.querySelector('.remote-dialog[open] .remote-info dd'));
+              document.querySelector('.remote-dialog .remote-panel-header button').click();
+              document.querySelector('.connection-status .dock-toggle').click();
+              await waitFor(()=>document.querySelector('.connection-status strong')?.textContent!=='已连接');
+              const session=await window.__RATDESK_LOCAL_BRIDGE__.session({op:'status'});
+              if(!session.ok||session.state.activeId)throw Error('session disconnect');
+              const current=await hostbook({op:'list'});
+              const removed=await hostbook({op:'remove',revision:current.snapshot.revision,id:'Native loopback'});
+              if(!removed.ok)throw Error('loopback cleanup');
+              // The deliberate direct fixture mutation invalidates the adapter's book revision.
+              window.dispatchEvent(new Event('focus'));
+              document.querySelector('.nav-item[aria-label="本机共享"]').click();
+              await waitFor(()=>document.querySelector('.share-status .dock-toggle'));
               document.querySelector('.share-status .dock-toggle').click();
               await waitFor(() => document.querySelector('.connection-status strong')?.textContent === '未启动');
               const stopped = await share({op:'status'});
               if (!stopped.ok || stopped.state.running || stopped.state.password) throw Error('share not stopped');
               document.querySelector('.nav-item[aria-label="设备"]').click();
-              await waitFor(() => hasRow('Desktop'));
+              window.dispatchEvent(new Event('focus'));
+              await waitFor(() => hasRow('Desktop') && !hasRow('Native loopback') && !document.querySelector('.add-button')?.disabled);
 
               if (!matchMedia('(prefers-color-scheme: dark)').matches || getComputedStyle(document.documentElement).getPropertyValue('--background').trim() !== '#111113') throw Error('dark theme not applied');
               if (!document.querySelector('.dock-toggle') || !document.querySelector('.filter-control .setting-switch')) throw Error('preview layout mismatch');
@@ -171,18 +225,21 @@ internal sealed class RatDeskWindow : Form
                 chrome.webview.addEventListener('message', handler);
                 chrome.webview.postMessage({method:'self-test-reference'});
               });
+              await waitFor(() => !document.querySelector('.add-button')?.disabled);
               document.querySelector('.add-button').click();
-              await waitFor(() => document.querySelector('dialog[open]'));
+              await waitFor(() => document.querySelector('dialog[open] #device-name'));
               function fill(id,val) {
                 const el=document.getElementById(id); el.value=val;
                 el.dispatchEvent(new Event('input',{bubbles:true}));
               }
               fill('device-name','Native saved host'); fill('device-host','203.0.113.42');
-              document.querySelector('dialog form').requestSubmit();
-              await waitFor(() => hasRow('Native saved host') && !document.querySelector('dialog[open]'));
+              await waitFor(() => !document.querySelector('dialog[open] button[type="submit"]')?.disabled);
+              document.querySelector('dialog[open] form').requestSubmit();
+              try { await waitFor(() => hasRow('Native saved host') && !document.querySelector('dialog[open]')); }
+              catch { throw Error('hostbook save: '+(document.querySelector('dialog[open] .error-note')?.textContent || 'no response')); }
               await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
               report(true);
-            } catch { report(false); }
+            } catch (err) { report(false, String(err?.message || err).slice(0,160)); }
           });
         })();
         """;
@@ -190,6 +247,7 @@ internal sealed class RatDeskWindow : Form
     private readonly bool testMode;
     private readonly HostBridge host;
     private readonly ShareBridge sharing;
+    private readonly SessionBridge session;
     private readonly string? testHome;
     private readonly System.Windows.Forms.Timer? watchdog;
     internal int ExitCode { get; private set; } = 1;
@@ -221,6 +279,7 @@ internal sealed class RatDeskWindow : Form
         }
         host = new HostBridge(testHome);
         sharing = new ShareBridge(testHome);
+        session = new SessionBridge(testHome);
         Controls.Add(web);
         Shown += async (_, _) => {
             FitWindow();
@@ -233,6 +292,7 @@ internal sealed class RatDeskWindow : Form
         };
         FormClosed += (_, _) => {
             watchdog?.Dispose();
+            session.Dispose();
             sharing.Dispose();
             web.Dispose();
             if (testHome is not null) {
@@ -283,8 +343,26 @@ internal sealed class RatDeskWindow : Form
         core.DownloadStarting += (_, e) => e.Cancel = true;
         core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
         core.WebResourceRequested += (_, e) => {
-            if (!e.Request.Uri.StartsWith(Origin + "/", StringComparison.Ordinal))
+            if (!e.Request.Uri.StartsWith(Origin + "/", StringComparison.Ordinal)
+                && !e.Request.Uri.StartsWith("data:image/png;base64,", StringComparison.Ordinal))
                 e.Response = environment.CreateWebResourceResponse(null, 403, "Blocked", "");
+        };
+        Rectangle? restoreBounds = null;
+        FormWindowState restoreState = FormWindowState.Normal;
+        core.ContainsFullScreenElementChanged += (_, _) => {
+            if (core.ContainsFullScreenElement && restoreBounds is null) {
+                restoreBounds = RestoreBounds;
+                restoreState = WindowState;
+                FormBorderStyle = FormBorderStyle.None;
+                WindowState = FormWindowState.Maximized;
+            } else if (!core.ContainsFullScreenElement && restoreBounds is Rectangle bounds) {
+                WindowState = FormWindowState.Normal;
+                FormBorderStyle = FormBorderStyle.Sizable;
+                Bounds = bounds;
+                WindowState = restoreState;
+                restoreBounds = null;
+                WindowPalette.Apply(Handle);
+            }
         };
         core.WebMessageReceived += OnMessage;
         await core.AddScriptToExecuteOnDocumentCreatedAsync(BridgeScript);
@@ -293,13 +371,16 @@ internal sealed class RatDeskWindow : Form
     }
     private async void OnMessage(object? sender, CoreWebView2WebMessageReceivedEventArgs e)
     {
-        if (!string.Equals(e.Source, Entry, StringComparison.Ordinal) || e.WebMessageAsJson.Length > 70000) return;
+        if (!string.Equals(e.Source, Entry, StringComparison.Ordinal) || e.WebMessageAsJson.Length > 1100000) return;
         int id = 0;
         try {
             using var doc = JsonDocument.Parse(e.WebMessageAsJson);
             var root = doc.RootElement;
             var method = root.GetProperty("method").GetString();
             if (testMode && method == "self-test-share-reference") {
+                if (!await sharing.VerifyFixtureAuthenticationAsync()) {
+                    WriteTest(false, "loopback-authentication-event-pipeline"); Close(); return;
+                }
                 await using var picture = File.Create(Path.Combine(AppContext.BaseDirectory, "native-share.png"));
                 await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, picture);
                 Reply(new { shareReferenceCaptured = true });
@@ -313,7 +394,8 @@ internal sealed class RatDeskWindow : Form
                 return;
             }
             if (testMode && method == "self-test") {
-                await FinishTestAsync(root.GetProperty("ok").GetBoolean(), root.GetProperty("nativeMotion").GetString() ?? "unknown");
+                await FinishTestAsync(root.GetProperty("ok").GetBoolean(), root.GetProperty("nativeMotion").GetString() ?? "unknown",
+                    root.TryGetProperty("failure",out var problem) ? problem.GetString() ?? "" : "");
                 return;
             }
             id = root.GetProperty("id").GetInt32();
@@ -323,6 +405,24 @@ internal sealed class RatDeskWindow : Form
                 Reply(new { id, ok = true, result });
             } else if (method == "share") {
                 var result = await sharing.RequestAsync(payload);
+                Reply(new { id, ok = true, result });
+            } else if (method == "session") {
+                IReadOnlyList<string>? droppedPaths = null;
+                if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("op", out var action) && action.GetString()=="upload_drop") {
+                    // Only actual DOM File objects from WebView2 may supply a native path.
+                    droppedPaths = e.AdditionalObjects?.OfType<CoreWebView2File>().Select(f=>f.Path).ToArray();
+                }
+                var result = await session.RequestAsync(payload, this, droppedPaths);
+                if (payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty("op", out var op) &&
+                    op.GetString() == "clip_get" && result["ok"]?.GetValue<bool>() == true) {
+                    var content = result["text"]?.GetValue<string>() ?? "";
+                    result.Remove("text");
+                    if (testMode) { result = new JsonObject { ["ok"] = false, ["error"] = "unsupported" }; }
+                    else {
+                        try { if (content.Length == 0) Clipboard.Clear(); else Clipboard.SetText(content); }
+                        catch (System.Runtime.InteropServices.ExternalException) { result = new JsonObject { ["ok"] = false, ["error"] = "local_error" }; }
+                    }
+                }
                 Reply(new { id, ok = true, result });
             } else if (method == "open_repository" && payload.ValueKind == JsonValueKind.Null) {
                 // A constant HTTPS destination; the renderer cannot supply a URL.
@@ -342,7 +442,7 @@ internal sealed class RatDeskWindow : Form
         ExitCode = ok ? 0 : 1;
         if (testMode) File.WriteAllText(Path.Combine(AppContext.BaseDirectory, "native-selftest.json"), JsonSerializer.Serialize(new { ok, stage, nativeMotion, dwm = WindowPalette.Diagnostics(Handle) }));
     }
-    private async Task FinishTestAsync(bool uiOk, string nativeMotion)
+    private async Task FinishTestAsync(bool uiOk, string nativeMotion, string failure)
     {
         if (!testMode) return;
         watchdog?.Stop();
@@ -354,7 +454,8 @@ internal sealed class RatDeskWindow : Form
                 await using var picture = File.Create(Path.Combine(AppContext.BaseDirectory, "native-selftest.png"));
                 await web.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png, picture);
             }
-            WriteTest(uiOk && saved && WindowPalette.Verify(Handle) && NetworkAddressCatalog.VerifyRanking(), "native-window-hostbook-loopback-share-actions-repository-and-dwm", nativeMotion);
+            WriteTest(uiOk && saved && WindowPalette.Verify(Handle) && NetworkAddressCatalog.VerifyRanking(),
+                uiOk ? "native-window-hostbook-loopback-session-share-actions-repository-and-dwm" : "native-ui-test-failed: " + failure, nativeMotion);
         } catch { WriteTest(false, "native-window-test"); }
         Close();
     }

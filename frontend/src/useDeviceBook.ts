@@ -1,7 +1,7 @@
 import { computed, onMounted, onUnmounted, ref, shallowRef } from 'vue'
 import { AdapterError } from './adapter'
-import { createAppAdapter } from './desktopAdapter'
-import { endpoint, type Device, type DeviceDraft, type Snapshot, type ShareStatus } from './types'
+import { createAppAdapter, SessionFailure } from './desktopAdapter'
+import { endpoint, type Credentials, type Device, type DeviceDraft, type Snapshot, type ShareStatus, type ShareOptions, type RemoteRequest, type RemoteReply } from './types'
 import type { MessageKey } from './i18n'
 
 export function useDeviceBook() {
@@ -18,15 +18,21 @@ export function useDeviceBook() {
   const ready = ref(false)
   const mutatingLocked = computed(() => !ready.value || busy.value || !!snapshot.value.nativeBusy)
   const connectionLocked = computed(() => !adapter.sessionAvailable || busy.value || !selected.value ||
-    (!isConnected.value && (!selected.value.online || !!active.value)))
+    (!isConnected.value && ((!desktop && !selected.value.online) || !!active.value)))
   const phase = computed(() => isConnected.value ? 'streaming' : selected.value?.online === true ? 'waiting' : 'stopped')
-  const statusTitle = computed<MessageKey>(() => !selected.value ? 'none' : isConnected.value ? 'connected' : selected.value.online === null ? 'unknownStatus' : selected.value.online ? 'available' : 'unavailable')
+  const statusTitle = computed<MessageKey>(() => !selected.value ? 'none' : isConnected.value ? (desktop ? 'connectedReal' : 'connected') : selected.value.online === null ? 'unknownStatus' : selected.value.online ? 'available' : 'unavailable')
   const sharing = shallowRef<ShareStatus>({ running: false, port: 47777 })
   const shareRunning = computed(() => sharing.value.running)
   const sharePort = ref(47777)
+  const shareRelay = ref(false)
+  const shareRelayHost = ref('')
+  const shareRelayPassword = ref('')
+  const shareCustomPassword = ref('')
   const shareBusy = ref(false)
   const shareReady = ref(false)
   let shareTimer: ReturnType<typeof setInterval> | undefined
+  let sessionTimer: ReturnType<typeof setInterval> | undefined
+  let remoteRequests = 0
   let shareRefreshing = false
   let shareRevision = 0
   const onlineCount = computed(() => snapshot.value.devices.filter(item => item.online === true).length)
@@ -41,8 +47,9 @@ export function useDeviceBook() {
   function errorKey(reason: unknown): MessageKey {
     if (reason instanceof AdapterError) return ({
       invalid: 'nameOrAddress', missing: 'deviceMissing', busy: 'activeElsewhere', offline: 'unavailable', active: 'activeDevice',
-      storage: 'storageError', stale: 'staleBook', duplicate: 'duplicateName', native_busy: 'nativeBusy', unsupported: 'unsupported', share_start: 'shareError', port_busy: 'portBusy', share_stop: 'shareStopError',
+      storage: 'storageError', stale: 'staleBook', duplicate: 'duplicateName', native_busy: 'nativeBusy', unsupported: 'unsupported', share_start: 'shareError', port_busy: 'portBusy', share_stop: 'shareStopError', share_timeout: 'shareTimeout', share_cert: 'shareCert', python_start: 'pythonStart', core_missing: 'coreMissing',
     } as const)[reason.code]
+    if (reason instanceof SessionFailure) return 'remoteOperationFailed'
     return 'storageError'
   }
   function showNotice(key: MessageKey) {
@@ -69,7 +76,7 @@ export function useDeviceBook() {
   async function disconnect() {
     if (!active.value || busy.value || !adapter.sessionAvailable) return
     busy.value = true
-    try { await adapter.disconnect(); receive(await adapter.snapshot()); showNotice('disconnectedNotice') }
+    try { await adapter.disconnect(); receive(await adapter.snapshot()); showNotice(desktop ? 'disconnectedReal' : 'disconnectedNotice') }
     catch (reason) { error.value = errorKey(reason) } finally { busy.value = false }
   }
   async function toggleConnection() {
@@ -80,8 +87,40 @@ export function useDeviceBook() {
       const device = selected.value
       await adapter.connect(device.id)
       receive(await adapter.snapshot())
-      showNotice('connectedNotice')
+      showNotice(desktop ? 'connectedNoticeReal' : 'connectedNotice')
     } catch (reason) { error.value = errorKey(reason) } finally { busy.value = false }
+  }
+  async function connectCredentials(credentials: Credentials): Promise<RemoteReply> {
+    if (!selected.value || connectionLocked.value) return { ok: false, error: 'busy' }
+    busy.value = true; error.value = null
+    try {
+      await adapter.connect(selected.value.id, credentials)
+      receive(await adapter.snapshot())
+      showNotice(snapshot.value.session?.passwordSaved === false ? 'passwordNotSaved' : 'connectedNoticeReal')
+      return { ok: true }
+    } catch (reason) {
+      if (reason instanceof SessionFailure) return reason.reply
+      return { ok: false, error: 'connection_lost' }
+    } finally { busy.value = false }
+  }
+  async function remoteRequest(request: RemoteRequest): Promise<RemoteReply> {
+    if (!adapter.remote || !adapter.sessionAvailable) return { ok: false, error: 'unsupported' }
+    remoteRequests++
+    try {
+      const reply = await adapter.remote(request)
+      if (!reply.ok && ['connection_lost', 'session_timeout', 'cancelled_session', 'not_connected'].includes(reply.error || '') && active.value) {
+        snapshot.value = { ...snapshot.value, activeId: null, session: { activeId: null, caps: {} } }
+      }
+      return reply
+    } finally { remoteRequests-- }
+  }
+  async function refreshOnline() {
+    if (busy.value) return
+    if (desktop && adapter.sessionAvailable) {
+      busy.value = true
+      try { await remoteRequest({ op: 'probe' }) } finally { busy.value = false }
+    }
+    await refresh()
   }
   async function refreshShare() {
     if (!adapter.shareAvailable || shareBusy.value || shareRefreshing) return
@@ -91,6 +130,7 @@ export function useDeviceBook() {
       const state = await adapter.shareStatus()
       if (revision !== shareRevision) return
       sharing.value = state
+      if (state.unexpectedExit) error.value = 'shareUnexpectedExit'
       if (state.running) sharePort.value = state.port
       shareReady.value = true
     } catch (reason) {
@@ -107,7 +147,18 @@ export function useDeviceBook() {
     shareBusy.value = true
     error.value = null
     try {
-      sharing.value = shareRunning.value ? await adapter.stopShare() : await adapter.startShare(sharePort.value)
+      const options: ShareOptions = {}
+      if (!shareRunning.value && desktop && shareRelay.value) {
+        if (!shareRelayHost.value.trim()) { error.value = 'nameOrAddress'; return }
+        options.relay = shareRelayHost.value.trim()
+        options.relayPassword = shareRelayPassword.value
+      }
+      if (!shareRunning.value && desktop && shareCustomPassword.value) {
+        if (shareCustomPassword.value.length < 16) { error.value = 'sharePasswordLength'; return }
+        options.password = shareCustomPassword.value
+      }
+      sharing.value = shareRunning.value ? await adapter.stopShare() : await adapter.startShare(sharePort.value, options)
+      if (sharing.value.running) { shareRelayPassword.value = ''; shareCustomPassword.value = '' }
       sharePort.value = sharing.value.port
     } catch (reason) { error.value = errorKey(reason) }
     finally { shareBusy.value = false }
@@ -131,23 +182,25 @@ export function useDeviceBook() {
     try { await adapter.remove(device.id); receive(await adapter.snapshot()); showNotice('removed') }
     catch (reason) { error.value = errorKey(reason) } finally { busy.value = false }
   }
-  function focusRefresh() { if (desktop) { void refresh(); void refreshShare() } }
+  function focusRefresh() { if (desktop) { if (!remoteRequests) void refresh(); void refreshShare() } }
   onMounted(() => {
     void refresh()
     void refreshShare()
     if (desktop) {
       window.addEventListener('focus', focusRefresh)
       shareTimer = setInterval(() => { if (shareRunning.value) void refreshShare() }, 1500)
+      sessionTimer = setInterval(() => { if (active.value && !busy.value && !remoteRequests) void refresh() }, 5000)
     }
   })
   onUnmounted(() => {
     clearTimeout(noticeTimer)
     clearInterval(shareTimer)
+    clearInterval(sessionTimer)
     if (desktop) window.removeEventListener('focus', focusRefresh)
   })
   return { desktop, sessionAvailable: adapter.sessionAvailable, shareAvailable: adapter.shareAvailable, snapshot, selectedId, query, onlineOnly, selected, active, isConnected, busy, mutatingLocked,
     connectionLocked, phase, statusTitle, onlineCount, filtered, notice, error,
-    selectDevice, clearFilters, refresh, disconnect, toggleConnection, sharing, shareRunning, sharePort, shareBusy, shareReady, toggleShare, refreshShare, saveDevice, removeSelected }
+    selectDevice, clearFilters, refresh, refreshOnline, disconnect, toggleConnection, connectCredentials, remoteRequest, sharing, shareRunning, sharePort, shareRelay, shareRelayHost, shareRelayPassword, shareCustomPassword, shareBusy, shareReady, toggleShare, refreshShare, saveDevice, removeSelected }
 }
 export type DeviceBook = ReturnType<typeof useDeviceBook>
 export type { Device, DeviceDraft }

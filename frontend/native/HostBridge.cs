@@ -13,7 +13,8 @@ internal sealed class HostBridge(string? fixtureHome)
     private ProcessStartInfo HostbookCommand()
     {
         var python = Environment.GetEnvironmentVariable("RATDESK_PYTHON");
-        if (!string.IsNullOrWhiteSpace(python) && (!Path.IsPathFullyQualified(python) || !File.Exists(python)))
+        if (string.IsNullOrWhiteSpace(python)) python = null;
+        if (python is not null && (!Path.IsPathFullyQualified(python) || !File.Exists(python)))
             throw new InvalidOperationException("storage");
         if (!File.Exists(Script)) throw new InvalidOperationException("storage");
         var info = new ProcessStartInfo(python ?? "python.exe") {

@@ -36,6 +36,25 @@ try {
 
   // Search and online filter must change actual device rows, not just a label.
   const search = page.getByRole('searchbox', { name: '搜索设备名称或地址' })
+  async function assertFocusFrame(name) {
+    const field = page.locator('.search-field')
+    const list = page.locator('.device-list')
+    const before = await field.boundingBox()
+    const listBefore = await list.boundingBox()
+    assert.ok(before && listBefore)
+    await search.focus()
+    await page.waitForFunction(() => {
+      const style = getComputedStyle(document.querySelector('.search-field'))
+      return style.boxShadow.includes('inset') && style.boxShadow.includes('2px') && style.outlineStyle === 'none'
+    }, undefined, { timeout: 3000 })
+    const after = await field.boundingBox()
+    assert.deepEqual(after, before)
+    assert.deepEqual(await list.boundingBox(), listBefore)
+    assert.ok(after.y + after.height < listBefore.y, 'focused field must not overlap device list')
+    await page.screenshot({ path: resolve(output, name), animations: 'disabled' })
+    await search.evaluate(el => el.blur())
+  }
+  await assertFocusFrame('search-focus-940x620.png')
   await search.fill('192.0.2.24')
   await row('Laptop').waitFor()
   await waitCount(1)
@@ -119,6 +138,7 @@ try {
     return view && Number(getComputedStyle(view).opacity) > .99 && !view.classList.contains('page-enter-active')
   }, undefined, { timeout: 3000 })
   await page.screenshot({ path: resolve(output, 'after-390x620.png'), animations: 'disabled' })
+  await assertFocusFrame('search-focus-390x620.png')
   await page.getByRole('button', { name: '添加设备' }).click()
   const dialog = page.getByRole('dialog')
   await dialog.waitFor()

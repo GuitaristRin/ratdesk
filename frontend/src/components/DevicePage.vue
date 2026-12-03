@@ -5,17 +5,43 @@ import { useMotionValue } from 'motion-v'
 import DockToggle from './DockToggle.vue'
 import SettingSwitch from './SettingSwitch.vue'
 import DeviceEditor from './DeviceEditor.vue'
+import ConnectDialog from './ConnectDialog.vue'
+import RemotePanel from './RemotePanel.vue'
 import { t, vLocaleText } from '../i18n'
 import { endpoint, type Device } from '../types'
 import type { DeviceBook } from '../useDeviceBook'
 
 const props = defineProps<{ book: DeviceBook }>()
-const { desktop, snapshot, selectedId, query, onlineOnly, selected, active, isConnected, busy, mutatingLocked,
+const { desktop, sessionAvailable, snapshot, selectedId, query, onlineOnly, selected, active, isConnected, busy, mutatingLocked,
   connectionLocked, phase, statusTitle, onlineCount, filtered, selectDevice, clearFilters,
-  refresh, disconnect, toggleConnection, saveDevice, removeSelected } = props.book
+  refresh, refreshOnline, disconnect, toggleConnection, saveDevice, removeSelected } = props.book
 const selectedIndex = computed(() => filtered.value.findIndex(device => device.id === selectedId.value))
 const mouseX = useMotionValue(Infinity)
 const editor = ref<InstanceType<typeof DeviceEditor> | null>(null)
+const connectionDialog = ref<InstanceType<typeof ConnectDialog> | null>(null)
+const remotePanel = ref<InstanceType<typeof RemotePanel> | null>(null)
+function openConnectedDesktop(id: string) {
+  if (active.value?.id !== id || selectedId.value !== id) return
+  if (snapshot.value.session?.caps.desktop === false) return
+  void remotePanel.value?.open('desktop')
+}
+function openDevice(device: Device) {
+  selectDevice(device.id)
+  if (!desktop || !sessionAvailable || busy.value) return
+  if (isConnected.value) openConnectedDesktop(device.id)
+  else if (!connectionLocked.value) connectionDialog.value?.open(device)
+}
+function toggleDeviceConnection() {
+  if (desktop && sessionAvailable && !isConnected.value && selected.value) openDevice(selected.value)
+  else void toggleConnection()
+}
+function actionAllowed(label: string) {
+  if (!desktop || !sessionAvailable || !selected.value) return false
+  if (label === 'wake') return true
+  if (!isConnected.value || busy.value) return false
+  const capability: Record<string, string> = { desktop:'desktop', terminal:'exec', screen:'screen', clipget:'clip', clipset:'clip' }
+  return !capability[label] || snapshot.value.session?.caps[capability[label]] !== false
+}
 const actions = [
   { label: 'desktop', icon: Monitor }, { label: 'files', icon: Folder }, { label: 'terminal', icon: Terminal },
   { label: 'speed', icon: Zap }, { label: 'clipget', icon: Clipboard }, { label: 'clipset', icon: ClipboardPaste },
@@ -38,12 +64,12 @@ defineExpose({ openEditor })
       <div class="connection-control">
         <span v-locale-text class="connect-hint">{{ t(isConnected ? 'disconnect' : 'connect') }}</span>
         <DockToggle :active="isConnected" :disabled="connectionLocked" :mouse-x="mouseX"
-          :aria-label-override="desktop ? t('connect') : undefined"
-          :title="desktop ? t('unsupported') : undefined" @toggle="toggleConnection" />
+          :aria-label-override="desktop ? t(isConnected ? 'disconnect' : 'connect') : undefined"
+          :title="desktop && !sessionAvailable ? t('unsupported') : undefined" @toggle="toggleDeviceConnection" />
       </div>
     </div>
     <div v-if="desktop && snapshot.nativeBusy" class="active-notice">
-      <span>{{ t('nativeBusy') }}</span><button class="button secondary" :disabled="busy" @click="refresh"><RefreshCw :size="13" />{{ t('refresh') }}</button>
+      <span>{{ t('nativeBusy') }}</span><button class="button secondary" :disabled="busy" @click="refreshOnline"><RefreshCw :size="13" />{{ t('refresh') }}</button>
     </div>
     <div v-else-if="active && !isConnected" class="active-notice">
       <span>{{ t('connectedAs') }} · {{ active.name }}</span><button class="button secondary" @click="disconnect">{{ t('disconnectFirst') }}</button>
@@ -65,26 +91,28 @@ defineExpose({ openEditor })
         <TransitionGroup tag="div" name="device-list" class="device-rows">
         <button v-for="device in filtered" :key="device.id" class="setting-row device-row"
           :class="{ 'device-selected': selectedId === device.id }" :aria-pressed="selectedId === device.id"
-          @click="selectDevice(device.id)" :title="endpoint(device)">
+          @click="openDevice(device)" :title="desktop && sessionAvailable ? t(isConnected && selectedId === device.id ? 'desktop' : 'connect') + ' · ' + endpoint(device) : endpoint(device)">
           <span class="device-icon"><component :is="device.name.toLowerCase().includes('laptop') ? Laptop : Monitor" :size="19" :stroke-width="1.6" /></span>
           <span class="device-text"><strong>{{ device.name }}</strong><small>{{ endpoint(device) }}<span class="platform"> · {{ device.platform === 'windows' ? 'Windows' : device.platform === 'linux' ? 'Linux' : t('other') }}</span></small></span>
-          <span class="device-state" :class="{ live: device.online === true }"><i aria-hidden="true"></i><span v-locale-text>{{ device.id === active?.id ? t('connected') : t(device.online === null ? 'unknown' : device.online ? 'online' : 'offline') }}</span></span>
+          <span class="device-state" :class="{ live: device.online === true }"><i aria-hidden="true"></i><span v-locale-text>{{ device.id === active?.id ? t(desktop ? 'connectedReal' : 'connected') : t(device.online === null ? 'unknown' : device.online ? 'online' : 'offline') }}</span></span>
           <ChevronRight class="row-chevron" :size="15" :stroke-width="1.6" />
         </button>
-        <div v-if="!filtered.length" key="empty-state" class="empty-state"><span>{{ t(busy ? 'loadingBook' : desktop && onlineOnly && snapshot.devices.length ? 'unknownFilter' : snapshot.devices.length ? 'empty' : 'emptyAll') }}</span><button v-if="snapshot.devices.length" class="button secondary" @click="clearFilters">{{ t('clear') }}</button><button v-else-if="desktop" class="button secondary" :disabled="busy" @click="refresh">{{ t('refresh') }}</button></div>
+        <div v-if="!filtered.length" key="empty-state" class="empty-state"><span>{{ t(busy ? 'loadingBook' : desktop && onlineOnly && snapshot.devices.length ? 'unknownFilter' : snapshot.devices.length ? 'empty' : 'emptyAll') }}</span><button v-if="snapshot.devices.length" class="button secondary" @click="clearFilters">{{ t('clear') }}</button><button v-else-if="desktop" class="button secondary" :disabled="busy" @click="refreshOnline">{{ t('refresh') }}</button></div>
         </TransitionGroup>
       </div>
       <div v-if="selected" class="device-footer">
         <span class="page-note" v-locale-text>{{ t(selected.mode === 'direct' ? 'direct' : 'relay') }}</span>
-        <div class="inline-actions"><button v-if="desktop" class="icon-text" :disabled="busy" :aria-label="t('refresh')" :title="t('refresh')" @click="refresh"><RefreshCw :size="13" /></button><button class="icon-text" :disabled="isConnected || mutatingLocked" @click="openEditor(selected)"><Edit2 :size="13" />{{ t('edit') }}</button><button class="icon-text" :disabled="isConnected || mutatingLocked" @click="confirmDelete"><Trash2 :size="13" />{{ t('remove') }}</button></div>
+        <div class="inline-actions"><button v-if="desktop" class="icon-text" :disabled="busy" :aria-label="t('refresh')" :title="t('refresh')" @click="refreshOnline"><RefreshCw :size="13" /></button><button class="icon-text" :disabled="isConnected || mutatingLocked" @click="openEditor(selected)"><Edit2 :size="13" />{{ t('edit') }}</button><button class="icon-text" :disabled="isConnected || mutatingLocked" @click="confirmDelete"><Trash2 :size="13" />{{ t('remove') }}</button></div>
       </div>
     </section>
     <section class="setting-group">
       <div class="group-heading"><h2 v-locale-text>{{ t('actions') }}</h2></div>
       <div class="settings-list action-grid">
-        <button v-for="item in actions" :key="item.label" class="mock-action" disabled><component :is="item.icon" :size="17" :stroke-width="1.6" /><span v-locale-text>{{ t(item.label) }}</span></button>
+        <button v-for="item in actions" :key="item.label" class="mock-action" :disabled="!actionAllowed(item.label)" @click="remotePanel?.open(item.label)"><component :is="item.icon" :size="17" :stroke-width="1.6" /><span v-locale-text>{{ t(item.label) }}</span></button>
       </div>
     </section>
     <DeviceEditor ref="editor" :desktop="desktop" :busy="mutatingLocked" :save="saveDevice" />
+    <ConnectDialog v-if="desktop && sessionAvailable" ref="connectionDialog" :book="book" @connected="openConnectedDesktop" />
+    <RemotePanel v-if="desktop && sessionAvailable" ref="remotePanel" :book="book" />
   </section>
 </template>
