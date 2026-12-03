@@ -6,7 +6,7 @@
 
 双击 `native/publish/RatDesk.exe`，或 `launch-desktop.cmd`。发布目录内的 DLL、web 与 core 文件是应用资源，请整体保留；需要本机已安装 .NET Desktop Runtime 9、WebView2 和 Python 3.8+。
 
-需要重新构建时，在 frontend 下执行：
+构建需要 Node.js（已验证为 Node.js 24）、.NET SDK 9、WebView2 Runtime 和 Python 3.8+。在 frontend 下执行：
 
 ```powershell
 npm ci
