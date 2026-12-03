@@ -47,13 +47,13 @@ export function createLocalHostBridge({ home } = {}) {
   }
   let state = { running: false, port: 47777 }
   const share = async req => {
-    if (req.op === 'start') state = { running: true, port: req.port, ips: ['198.51.100.20', '192.0.2.10', '203.0.113.40'], addresses: [{ ip: '192.0.2.10', name: 'Ethernet', description: 'Physical adapter' }, { ip: '198.51.100.20', name: 'Virtual adapter A', description: 'Test tunnel' }, { ip: '203.0.113.40', name: 'Virtual adapter B' }], ident: 'DEMO-01', password: 'TEST_FIXTURE_ONLY' }
+    if (req.op === 'start') state = { running: true, port: req.port, ips: ['198.51.100.20', '192.0.2.10', '203.0.113.40'], addresses: [{ ip: '192.0.2.10', name: 'Ethernet', description: 'Physical adapter' }, { ip: '198.51.100.20', name: 'Virtual adapter A', description: 'Test tunnel' }, { ip: '203.0.113.40', name: 'Virtual adapter B' }], ident: 'DEMO-01', password: 'TEST_FIXTURE_ONLY', clients: 0, lastEvent: 'waiting', relayEnabled: false }
     else if (req.op === 'stop') state = { running: false, port: state.port }
     else if (req.op !== 'status') return { ok: false, error: 'invalid' }
     return { ok: true, state }
   }
   let opened = 0
-  return { request, share, openRepository: async () => (++opened > 0), repositoryOpenCount: () => opened }
+  return { request, share, setShareActivity(clients, lastEvent) { state = { ...state, clients, lastEvent } }, openRepository: async () => (++opened > 0), repositoryOpenCount: () => opened }
 }
 
 export async function attachLocalHost(page, expectedUrl, bridge) {
@@ -62,16 +62,18 @@ export async function attachLocalHost(page, expectedUrl, bridge) {
     if (frame !== page.mainFrame() || frame.url() !== expectedUrl) throw Error('Invalid local origin')
     if (method === 'hostbook') return bridge.request(payload)
     if (method === 'share') return bridge.share(payload)
+    if (method === 'session' && bridge.session) return bridge.session(payload)
     if (method === 'open_repository' && payload === null) return bridge.openRepository()
     throw Error('Unknown local command')
   })
-  await page.addInitScript(() => {
+  await page.addInitScript(hasSession => {
     Object.defineProperty(window, '__RATDESK_LOCAL_BRIDGE__', {
       value: Object.freeze({
         request: request => window.__ratdeskLocalInvoke('hostbook', request),
         share: request => window.__ratdeskLocalInvoke('share', request),
+        ...(hasSession ? { session: request => window.__ratdeskLocalInvoke('session', request.op==='upload_drop' ? {op:'upload_drop',names:request.files.map(f=>f.name)} : request) } : {}),
         openRepository: () => window.__ratdeskLocalInvoke('open_repository', null),
       }), writable: false, configurable: false,
     })
-  })
+  }, !!bridge.session)
 }

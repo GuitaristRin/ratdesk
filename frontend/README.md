@@ -1,34 +1,35 @@
 # RatDesk Vue 原生桌面应用
 
-**交付入口是 Windows 原生应用 RatDesk.exe，不是普通浏览器页面。** 主界面由 Vue 3 + TypeScript + Vite 实现并嵌入 Windows WebView2 原生窗口，保持 Dusk 的深色视觉体系、DWM 窗框调色、实际组件与过渡动画。Python 核心和 Android 网络协议保持原实现。
+**Windows 交付入口是 RatDesk.exe。** Vue 3 + TypeScript + Vite 嵌入 WinForms/WebView2 原生窗口，沿用 Dusk 深色主题、原生标题栏、圆角组件与动画。不会回退或弹出旧 Tkinter 界面，Python 只在隐藏的本地后端进程中复用既有 RatDesk 协议。
 
-## 本机打开
+## 构建与使用
 
-双击 `native/publish/RatDesk.exe`，或 `launch-desktop.cmd`。发布目录内的 DLL、web 与 core 文件是应用资源，请整体保留；需要本机已安装 .NET Desktop Runtime 9、WebView2 和 Python 3.8+。
-
-构建需要 Node.js（已验证为 Node.js 24）、.NET SDK 9、WebView2 Runtime 和 Python 3.8+。在 frontend 下执行：
+需要 Node.js 24（已验证）、.NET SDK / Desktop Runtime 9、WebView2 Runtime、Python 3.8+。在 frontend 目录：
 
 ```powershell
 npm ci
 npm run desktop:build
+.\launch-desktop.cmd
 ```
 
-如果已有共享会话运行，不要覆盖当前发布目录；可使用 `node scripts/build-native.mjs --staged` 在 `native/publish-next/` 单独构建，待共享停止后再正常构建。
+发布文件位于 `native/publish/RatDesk.exe`，DLL、web、core 资源需整体保留。可设置 `RATDESK_PYTHON` 为可信解释器的绝对路径，否则使用 PATH。如果当前正式窗口存在共享或连接会话，使用 `node scripts/build-native.mjs --staged` 独立构建，停止会话后再替换正式目录。
 
-正常启动读取当前用户真实 `~/.ratdesk/hosts.json`，通过本地标准输入输出（stdio）管理设备元数据。默认不监听网络端口，不自动探测、连接真实设备或启动被控服务。新桌面窗口不再启动原 Tkinter 界面。用户在本机共享页主动点击启动后，复用原 Python TLS 被控端监听指定端口；首次生成证书可能需要数秒。运行状态以监听成功为准，提供本机 IP、ID 与每次随机生成的临时密码（仅运行时显示、可复制）；IP 优先显示启用且有网关的物理网卡，其他监听地址按网卡名称折叠展示并支持复制，未对地址进行远端探测；仅将密码发给信任的人。停止或关闭窗口关闭该实例的子进程和网络会话，不自动映射公网端口或更改防火墙。远端控制客户端会话尚未接入；离线 mock 可验证连接/断开及共享启动/停止状态，不代表真实连接。若独立运行旧版导致主机簿被占用，拒绝并发写入。已保存设备的密码及中继密钥不进入 WebView；更换目标时清除旧密码，未探测设备显示未知。
+- **设备**：添加或选择已保存设备；支持直连 IP 和中继地址 + ID。手动刷新探测在线状态，不自动探测或连接。单击设备或圆形连接按钮输入密码，首次连接核对并确认 TLS 指纹；认证成功自动打开远程桌面，已连接设备单击可重新进入画面。可选择用 Windows DPAPI 记住密码，指纹变化时拒绝连接。
+- **远程桌面**：实时增量画面、画质、显示器、仅查看/键鼠控制、重同步、全屏、剪贴板与拖放上传。默认仅查看，用户主动启用控制后才转发输入。
+- **远程工具**：文件浏览、创建目录、文件/目录上传下载、断点续传、进度及明确取消断开、删除确认；命令行、双向测速、剪贴板收发、截图预览及保存、系统信息与 WoL。
+- **本机共享**：默认停止；用户主动启动才监听端口。随机临时密码或自定义至少 16 位密码；展示物理网卡优先的 IP、端口、ID、认证会话数、失败原因和中继注册状态。中继必须显式启用并配置服务器；默认关闭，不自动设置 UPnP、路由或防火墙。停止或关闭窗口结束该实例拥有的服务和会话。
 
-可以设置环境变量 `RATDESK_PYTHON` 为可信 Python 解释器绝对路径，未设置时使用 PATH。
+真实主机簿位于当前用户 `~/.ratdesk/hosts.json`。原有密码或中继密钥不被主机簿响应返回至 WebView；用户输入的密码只通过本地 IPC 传递，未选择记住时不持久化。替换目标清除旧凭据。不要对不受信任的设备开放共享。
 
 ## 架构
 
-- `src/App.vue`：Dusk 外壳及导航。
-- `src/components/DevicePage.vue` / `DeviceEditor.vue` / `SharePage.vue` / `SettingsPage.vue`：拆分的页面与表单。
-- `src/useDeviceBook.ts`：状态、选择、筛选、快照与错误。
-- `src/adapter.ts`（mock）与 `src/desktopAdapter.ts`（真实主机簿）。
-- `native/Program.cs`、`native/HostBridge.cs`、`native/ShareBridge.cs`：Windows 原生窗口和受限 WebView2 IPC，将编译后的 Vue 资源以虚拟本地主机映射到 WebView，不启动 HTTP 服务器；允许本地主机簿 list/add/update/remove、共享 status/start/stop、固定 GitHub 仓库链接；旧 GUI 启动方法及参数已删除。共享进程只接收端口和宿主随机密码，经 stdio 管道控制生命周期。
-- `native/NetworkAddressCatalog.cs`：使用 Windows SDK 的 GetIfEntry2 硬件标记、活动状态与 IPv4 网关对服务已通告的地址排序，保留全部候选供折叠展示。只读取网卡元数据，不修改网络。
-- 正式交付仅保留通过自测的 WinForms/WebView2 宿主；此前未成功构建的 Tauri 原型已从提交范围移出，保留于本地忽略的归档目录。
-- `pc/ratdesk.py` 中 HostStore、hostbook_request、ui_hosts_main、ui_share_main：主机簿存储和现有 serve() 生命周期，不修改远控协议。原独立 CLI 入口保留，但 Vue 和原生宿主均不调用 gui。
+- `src/App.vue`、`src/components/DevicePage.vue`、`DeviceEditor.vue`、`SharePage.vue`、`SettingsPage.vue`：Dusk 页面、状态与表单。
+- `src/components/ConnectDialog.vue`、`RemotePanel.vue`、`RemoteDesktop.vue`：认证与指纹确认、真实远程操作工作区、Canvas 增量画面与受控键鼠。
+- `src/useDeviceBook.ts`、`src/desktopAdapter.ts`：会话、在线探测、状态与固定操作集合；`src/adapter.ts` 仅供隔离 mock 测试。
+- `native/Program.cs`、`HostBridge.cs`、`ShareBridge.cs`、`SessionBridge.cs`：Windows 窗口与受限 WebView2 IPC。虚拟本地 origin，不启动 HTTP 服务；后台 stdio 进程由原生窗口持有。文件选择、保存、剪贴板和拖放路径由原生宿主处理，拒绝任意本机文件路径 IPC。
+- `native/NetworkAddressCatalog.cs`：只读 Windows 网卡状态、硬件标志和 IPv4 网关，排序并保留全部监听候选。
+- `pc/ui_session.py`：复用 `pc/ratdesk.py` 的 Cli、DesktopSession、主机簿、TLS 和中继能力；只连接选中的已保存设备。首次信任成功认证后才固定指纹；原网络协议不变。窗口关闭时释放所属会话。
+- `pc/ratdesk.py`：原有核心及被控端，共享以 stdio 就绪、认证事件和中继状态为准。保留独立 PC CLI 兼容入口，新应用从不调用旧 GUI。
 
 ## 测试
 
@@ -37,25 +38,25 @@ npm run build
 npm test
 npm run test:ui
 npm run test:desktop
+npm run test:remote
 npm run test:motion
 ```
 
-普通离线 HTML 是自动化内部验证产物，不是交付入口。浏览器 QA 使用虚构数据，真实存储测试通过临时 HOME / USERPROFILE。因此不会访问或修改真实主机簿。
+离线 HTML 仅用于内部自动化验证，不是发布入口。远程 UI 点测使用合成帧、虚构设备与临时 HOME；不会连接真实设备或改变剪贴板、文件、输入和路由。
 
 原生应用自测：
 
 ```powershell
 $process = Start-Process -FilePath native/publish/RatDesk.exe -ArgumentList '--self-test' -PassThru
-$process.WaitForExit(55000)
+$process.WaitForExit(60000)
 $process.ExitCode
 ```
 
-仅使用隔离虚构主机簿，运行原生窗口完成 Vue 表单、实际文件持久化、旧 IPC 拒绝、固定仓库链接调用、真实被控端仅在 127.0.0.1 和临时端口启动/停止，以及截图后关闭。结果在发布目录的 `native-selftest.json`、`native-selftest.png`、`native-window-dark.png`（真实窗口含系统标题栏）。不会打开外部浏览器、对外共享或连接任何远端设备。
+真实原生窗口在临时 HOME、仅 127.0.0.1 随机端口下验证共享认证、会话连接、系统信息、断开、主机簿、旧入口拒绝、原生标题栏和动画。自测日志与截图位于发布目录；实际远端画面不用于测试截图。
 
 从仓库根执行：
 
 ```powershell
-python -m py_compile pc/ratdesk.py
 python -B -m unittest discover -s pc/tests -p "test_ui_*.py" -v
 node .agents/skills/agent-notes/scripts/verify-agent-notes.mjs
 node .agents/skills/project-docs/scripts/check-docs-links.mjs
@@ -64,6 +65,4 @@ node .agents/skills/stable-tests/scripts/verify-test-stability.mjs
 
 ## 界面来源
 
-Dusk（LoMoCatAp/Dusk）本机 main 参考提交 `9fa856d92bbc3cd116702f9ce4b88a1ced214885`：src/App.vue（导航、内容切换和状态布局）、src/style.css（配色、字号、间距、交互控件）、src/i18n.ts（语言过渡）、src/components/SettingSwitch.vue、src/components/DockToggle.vue。源许可见 `DUSK-LICENSE.txt`。Dusk 项目未修改。
-
-新圆脸鼠形标志源在 assets/ratdesk.svg；可执行 npm run icon:generate 更新多分辨率 ICO。
+Dusk（LoMoCatAp/Dusk）本机 main 参考提交 `9fa856d92bbc3cd116702f9ce4b88a1ced214885`：src/App.vue（导航与切换）、src/style.css（配色、间距、交互控件）、src/i18n.ts（语言过渡）、src/components/SettingSwitch.vue、src/components/DockToggle.vue。源许可见 [DUSK-LICENSE.txt](DUSK-LICENSE.txt)，Dusk 原项目未修改。鼠形标志在 `assets/ratdesk.svg`，可执行 npm run icon:generate 更新 ICO。

@@ -1154,8 +1154,12 @@ def handle_data_conn(tls, peer, hdr):
             pass
 
 
-def handle_conn(tls, peer):
+def handle_conn(tls, peer, on_session_event=None):
     ip = peer[0]
+    authenticated = False
+    def event(kind):
+        if on_session_event is not None:
+            on_session_event(kind)
     try:
         tls.settimeout(30)
         first = recv_msg(tls)
@@ -1163,6 +1167,7 @@ def handle_conn(tls, peer):
             if first.get("op") != "auth1":
                 return
             if not _auth_check_ip(ip):
+                event("auth_locked")
                 send_msg(tls, {"ok": False, "error": "失败次数过多，已临时锁定 %ds" % AUTH_FAIL_LOCK})
                 return
             nc = bytes.fromhex(str(first.get("nc") or ""))
@@ -1171,6 +1176,7 @@ def handle_conn(tls, peer):
                 # 两端协议不同（例如远程桌面帧格式变了）会表现成"连上了但画面出不来"，
                 # 与其让人猜，不如直接拒绝并说清楚
                 _log("拒绝连接 %s：客户端协议 v%s，服务端 v%d" % (ip, cver or "?", PROTO_VER))
+                event("version_mismatch")
                 send_msg(tls, {"ok": False,
                                "error": "控制端协议版本 v%s 与服务端 v%d 不一致，请把两端"
                                         "都更新为同一个 ratdesk.exe（服务端版本 v%s）"
@@ -1187,6 +1193,7 @@ def handle_conn(tls, peer):
             if not hmac.compare_digest(proof_c, str(second.get("proof") or "")):
                 _auth_fail(ip)
                 time.sleep(0.6)
+                event("auth_failed")
                 send_msg(tls, {"ok": False, "error": "密码错误"})
                 _log("认证失败 <- %s" % ip)
                 return
@@ -1195,6 +1202,8 @@ def handle_conn(tls, peer):
             send_msg(tls, {"ok": True, "proof": proof_s,
                            "host": platform.node(), "user": getpass.getuser(),
                            "cwd": ops.sess.cwd, "ver": PROTO_VER, "app": VERSION})
+            authenticated = True
+            event("connected")
             tls.settimeout(1800)
             _log("已连接 %s (%s, 协议 v%s, 客户端 v%s)"
                  % (ip, getpass.getuser(), cver, first.get("app") or "?"))
@@ -1238,6 +1247,8 @@ def handle_conn(tls, peer):
     except Exception as e:
         _log("连接异常 %s: %s" % (ip, e))
     finally:
+        if authenticated:
+            event("disconnected")
         try:
             tls.close()
         except Exception:
@@ -1252,7 +1263,8 @@ ALLOW_NETS = []
 
 
 def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
-          no_exec=False, read_only=False, log_file=None, stop_event=None, on_ready=None):
+          no_exec=False, read_only=False, log_file=None, stop_event=None, on_ready=None,
+          on_session_event=None, on_relay_state=None):
     global SERVER_PASSWORD, SERVER_ROOT, SERVER_NOEXEC, SERVER_RO, ALLOW_NETS, LOG_PATH
     SERVER_PASSWORD = password
     SERVER_ROOT = os.path.abspath(root) if root else None
@@ -1285,9 +1297,6 @@ def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
             _log("公网直连地址: %s:%d" % (ext_ip, port) if ext_ip else "网关: %s" % gw)
         except Exception as e:
             _log("UPnP 映射失败: %s（可在路由器上手动做端口转发）" % e)
-
-    if relay:
-        threading.Thread(target=_relay_target_loop, args=(relay, ctx, ident), daemon=True).start()
 
     if stop_event is not None and stop_event.is_set():
         return
@@ -1342,11 +1351,15 @@ def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
             except Exception:
                 pass
             return
-        handle_conn(tls, peer)
+        handle_conn(tls, peer, on_session_event)
 
     try:
         if on_ready is not None and (stop_event is None or not stop_event.is_set()):
             on_ready(lsn.getsockname()[1], ident, lan_ips() if listen == "0.0.0.0" else [listen])
+        if relay and (stop_event is None or not stop_event.is_set()):
+            threading.Thread(target=_relay_target_loop,
+                             args=(relay, ctx, ident, stop_event, on_relay_state, on_session_event),
+                             daemon=True).start()
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -1444,8 +1457,12 @@ def _tls_client(raw, label, trust):
     _tune_sock(raw)
     tls = client_ssl_ctx().wrap_socket(raw)
     fp = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
-    pin_fingerprint(label, fp, trust)
-    return tls
+    try:
+        pin_fingerprint(label, fp, trust)
+        return tls
+    except Exception:
+        tls.close()
+        raise
 
 
 class DirectTransport:
@@ -1564,7 +1581,7 @@ def ident_from_fp(fp):
 
 # ---- 中继服务器（部署在有公网IP的 VPS 上） ----
 
-def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None):
+def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None, stop_event=None, on_ready=None):
     targets = {}
     sessions = {}
     tlock, slock = threading.Lock(), threading.Lock()
@@ -1741,44 +1758,74 @@ def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None):
     print("被控端用 --relay 指向本机注册；控制端用 --relay + --id 连接。")
     print("注意：本机只转发 TLS 密文，无法看到会话内容。Ctrl+C 退出。")
     print("=" * 62, flush=True)
+    if stop_event is not None:
+        lsn.settimeout(0.5)
     try:
-        while True:
+        if on_ready is not None:
+            on_ready(lsn.getsockname()[1])
+        while stop_event is None or not stop_event.is_set():
             try:
                 raw, peer = lsn.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 break
             threading.Thread(target=handle, args=(raw,), daemon=True).start()
     except KeyboardInterrupt:
         print("\n中继服务器退出")
+    finally:
+        lsn.close()
 
 
-def _relay_target_loop(relay_addr, ctx, ident):
+def _relay_target_loop(relay_addr, ctx, ident, stop_event=None, on_state=None, on_session_event=None):
     h, rp, rpw = _parse_relay(relay_addr)
-    while True:
+    stop = stop_event or threading.Event()
+    def state(value):
+        if on_state is not None and not stop.is_set():
+            on_state(value)
+    while not stop.is_set():
+        state("connecting")
         try:
-            s = socket.create_connection((h, rp), timeout=15)
-            s.sendall((json.dumps({"role": "target", "id": ident,
-                                   "auth": _relay_auth(rpw, "target", "", ident)})
-                       + "\n").encode("utf-8"))
-            s.settimeout(None)   # 注册后长连接读通知，不能沿用连接阶段的15s超时
-            _log("已注册到中继 %s:%d（本机ID: %s）" % (h, rp, ident))
-            f = s.makefile("rb")
-            for line in f:
-                try:
-                    m = json.loads(line)
-                except Exception:
-                    continue
-                if m.get("op") == "dial":
-                    threading.Thread(target=_relay_dial,
-                                     args=(h, rp, rpw, ctx, str(m.get("session"))),
-                                     daemon=True).start()
-            _log("与中继的连接断开，10 秒后重试")
-        except Exception as e:
-            _log("中继注册失败(%s)，10 秒后重试" % e)
-        time.sleep(10)
+            with socket.create_connection((h, rp), timeout=15) as s:
+                s.sendall((json.dumps({"role": "target", "id": ident,
+                                       "auth": _relay_auth(rpw, "target", "", ident)})
+                           + "\n").encode("utf-8"))
+                # Legacy relays don't ACK registration. Confirm via their existing ping role.
+                if on_state is not None:
+                    import select
+                    deadline = time.monotonic() + 5
+                    while not stop.is_set() and time.monotonic() < deadline:
+                        if select.select([s], [], [], 0.15)[0]:
+                            break
+                        if host_probe({"mode":"relay","relay":relay_addr,"ident":ident}, timeout=1):
+                            state("ready")
+                            break
+                    else:
+                        state("offline")
+                s.settimeout(None)
+                _log("已连接中继 %s:%d" % (h, rp))
+                with s.makefile("rb") as f:
+                    for line in f:
+                        if stop.is_set():
+                            break
+                        try:
+                            m = json.loads(line)
+                        except (ValueError, TypeError):
+                            continue
+                        if m.get("ok") is False:
+                            break
+                        if m.get("op") == "dial":
+                            state("ready")
+                            threading.Thread(target=_relay_dial,
+                                args=(h,rp,rpw,ctx,str(m.get("session")),on_session_event),daemon=True).start()
+        except OSError as e:
+            _log("中继连接失败: %s" % type(e).__name__)
+        state("offline")
+        if stop.wait(10):
+            return
 
 
-def _relay_dial(h, p, rpw, ctx, sess):
+def _relay_dial(h, p, rpw, ctx, sess, on_session_event=None):
     try:
         raw = socket.create_connection((h, p), timeout=15)
         raw.sendall((json.dumps({"role": "dial", "session": sess,
@@ -1788,7 +1835,7 @@ def _relay_dial(h, p, rpw, ctx, sess):
     except Exception as e:
         _log("中继拨入失败: %s" % e)
         return
-    handle_conn(tls, ("relay", 0))
+    handle_conn(tls, ("relay", 0), on_session_event)
 
 
 # ---- UPnP 自动端口映射（供公网直接访问） ----
@@ -6958,7 +7005,7 @@ def _release_ui_instance(handle):
 
 def ui_share_main():
     """由桌面宿主持有的标准输入管道控制共享生命周期；无独立 GUI、无自动启动。
-    首行是端口和临时密码；关闭管道即停止。标准输出只返回一次 JSON 就绪/错误。
+    首行是端口和临时密码；关闭管道即停止。标准输出先返回就绪/错误，随后只发送脱敏会话状态。
     """
     import contextlib
     wire = sys.stdout
@@ -6974,9 +7021,22 @@ def ui_share_main():
         if len(raw) > 4096:
             raise ValueError("oversize")
         req = json.loads(raw.decode("utf-8"))
-        if not isinstance(req, dict) or set(req) != {"port", "password"}:
+        if not isinstance(req, dict) or not {"port", "password"} <= set(req) or set(req) - {"port", "password", "relay", "relayPassword"}:
             raise ValueError("fields")
         port, password = req["port"], req["password"]
+        relay = req.get("relay", "")
+        relay_pw = req.get("relayPassword", "")
+        if not isinstance(relay, str) or not isinstance(relay_pw, str) or len(relay) > 200 or len(relay_pw) > 128:
+            raise ValueError("relay")
+        if relay:
+            if any(c.isspace() for c in relay) or any(c in relay for c in "/@") or len(relay.split(":")) > 2 or ":" in relay_pw:
+                raise ValueError("relay")
+            host, relay_port, _ = _parse_relay(relay)
+            if not host or not 1 <= relay_port <= 65535:
+                raise ValueError("relay")
+            if os.environ.get("RATDESK_SHARE_TEST_LOOPBACK") == "1" and host not in ("127.0.0.1", "localhost"):
+                raise ValueError("relay")
+            relay = "%s:%d:%s" % (host,relay_port,relay_pw)
         if type(port) is not int or not 1 <= port <= 65535:
             raise ValueError("port")
         if not isinstance(password, str) or not 16 <= len(password) <= 128 or any(ord(c) < 32 for c in password):
@@ -6999,18 +7059,44 @@ def ui_share_main():
     listen = os.environ.get("RATDESK_SERVE_LISTEN", "0.0.0.0")
     def ready(actual_port, ident, ips):
         if not stop.is_set():
-            report({"ok": True, "port": actual_port, "ident": ident, "ips": ips})
+            report({"ok": True, "port": actual_port, "ident": ident, "ips": ips, "relayEnabled": bool(relay)})
+    activity_lock = threading.Lock()
+    clients = 0
+    def session_event(kind):
+        nonlocal clients
+        with activity_lock:
+            if kind == "connected":
+                clients += 1
+            elif kind == "disconnected":
+                clients = max(0, clients - 1)
+            if stop.is_set():
+                return
+            try:
+                # Local stdio only: no addresses, names, credentials or raw errors.
+                print(json.dumps({"event": kind, "clients": clients}), file=wire, flush=True)
+            except OSError:
+                stop.set()
 
+    def relay_event(state):
+        with activity_lock:
+            if not stop.is_set():
+                try:
+                    print(json.dumps({"relay": state}), file=wire, flush=True)
+                except OSError:
+                    stop.set()
     try:
-        # Existing TLS/auth/permission policy is unchanged; no relay, UPnP or
-        # firewall changes. Diagnostics never enter the renderer IPC response.
+        # Explicitly opted-in relay; no automatic UPnP or firewall changes.
         with contextlib.redirect_stdout(sys.stderr):
-            serve(listen, port, password, None, stop_event=stop, on_ready=ready)
+            serve(listen, port, password, None, relay=relay or None, stop_event=stop, on_ready=ready,
+                  on_session_event=session_event, on_relay_state=relay_event)
         if not reported:
             report({"ok": False, "error": "share_start"})
         return 0
     except SystemExit as e:
         report({"ok": False, "error": "port_busy" if e.code == 1 else "share_start"})
+        return 1
+    except ssl.SSLError:
+        report({"ok": False, "error": "share_cert"})
         return 1
     except (OSError, ValueError, RuntimeError):
         report({"ok": False, "error": "share_start"})

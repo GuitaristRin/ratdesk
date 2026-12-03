@@ -6,7 +6,7 @@ const fixture: Device[] = [
   { id: 'demo-3', name: 'Linux workstation', platform: 'linux', mode: 'direct', host: '198.51.100.12', port: 47777, relay: '', ident: '', online: false },
   { id: 'demo-4', name: 'Home PC', platform: 'windows', mode: 'relay', host: '', port: 47777, relay: 'relay.example.invalid:47780', ident: 'DEMO-04', online: false },
 ]
-export type AdapterErrorCode = 'invalid' | 'missing' | 'busy' | 'offline' | 'active' | 'storage' | 'stale' | 'duplicate' | 'native_busy' | 'unsupported' | 'share_start' | 'port_busy' | 'share_stop'
+export type AdapterErrorCode = 'invalid' | 'missing' | 'busy' | 'offline' | 'active' | 'storage' | 'stale' | 'duplicate' | 'native_busy' | 'unsupported' | 'share_start' | 'port_busy' | 'share_stop' | 'share_timeout' | 'share_cert' | 'python_start' | 'core_missing'
 export class AdapterError extends Error {
   readonly code: AdapterErrorCode
   constructor(code: AdapterErrorCode) { super(code); this.code = code }

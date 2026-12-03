@@ -23,7 +23,7 @@ try {
     window.__motionObserved = []
     document.addEventListener('transitionrun', event => {
       const el = event.target
-      for (const name of ['nav-highlight','device-highlight','page','delay-reveal','language-highlight','status-text-enter-active','status-text-leave-active','device-dialog','action-icon-enter-active','copy-feedback-enter-active']) {
+      for (const name of ['nav-highlight','device-highlight','page','delay-reveal','language-highlight','status-text-enter-active','status-text-leave-active','device-dialog','action-icon-enter-active','copy-feedback-enter-active','search-field']) {
         if (el.classList?.contains(name)) window.__motionObserved.push(name + ':' + event.propertyName)
       }
     }, true)
@@ -36,6 +36,14 @@ try {
     }).observe(shell, { attributes: true, attributeFilter: ['class'] })
   })
   const motion = key => page.waitForFunction(key => window.__motionObserved.some(item => item.startsWith(key)), key, { timeout: 5000 })
+  const search = page.getByRole('searchbox', { name: '搜索设备名称或地址' })
+  await search.focus()
+  await motion('search-field:box-shadow')
+  await page.waitForFunction(() => {
+    const css = getComputedStyle(document.querySelector('.search-field'))
+    return css.boxShadow.includes('inset') && css.boxShadow.includes('2px') && css.outlineStyle === 'none'
+  })
+  await search.evaluate(el => el.blur())
   await page.getByRole('button', { name: '设置', exact: true }).click()
   await page.getByRole('radio', { name: 'English' }).waitFor()
   await motion('nav-highlight:transform')

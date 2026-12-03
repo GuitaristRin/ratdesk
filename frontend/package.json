@@ -11,6 +11,7 @@
     "desktop:build": "node scripts/build-native.mjs",
     "test:desktop": "node tests/desktop-preview.mjs",
     "test:motion": "node tests/motion.mjs",
+    "test:remote": "node tests/remote-preview.mjs",
     "icon:generate": "node scripts/generate-icon.mjs"
   },
   "dependencies": {
