@@ -1,0 +1,6 @@
+bin/
+obj/
+.nuget/
+.dotnet/
+publish/
+publish-next/
