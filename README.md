@@ -13,7 +13,7 @@ Windows / Linux(X11) 双平台互控，**安卓端**可控制所有平台。
 
 ## 快速开始
 
-**电脑（被控端）**：双击 [Release](../../releases) 里的 `ratdesk-vX.Y.exe`
+**电脑（被控端）**：双击 [Release](https://github.com/flyfuckrat/ratdesk/releases) 里的 `ratdesk-vX.Y.exe`
 （或 `python ratdesk.py serve --password 强密码`），界面会显示本机 IP 和连接密码。
 
 **电脑控制电脑**：另一台电脑运行同一程序，填 IP + 密码即可。
