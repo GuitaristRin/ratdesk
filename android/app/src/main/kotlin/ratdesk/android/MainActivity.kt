@@ -2,9 +2,13 @@ package ratdesk.android
 
 import android.content.Context
 import android.content.Intent
+import android.hardware.input.InputManager
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.view.Gravity
+import android.view.InputDevice
 import android.view.ViewGroup
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
@@ -68,7 +72,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var editPw: EditText
     private lateinit var spinQuality: Spinner
     private lateinit var listLayout: LinearLayout
+    private lateinit var peripheralStatus: TextView
+    private var inputManager: InputManager? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val qualities = listOf("auto", "fluent", "hd", "eco")
+
+    private val inputListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = refreshPeripherals()
+        override fun onInputDeviceRemoved(deviceId: Int) = refreshPeripherals()
+        override fun onInputDeviceChanged(deviceId: Int) = refreshPeripherals()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -143,6 +156,13 @@ class MainActivity : AppCompatActivity() {
         col.addView(btn)
         btn.setOnClickListener { doConnect() }
 
+        peripheralStatus = TextView(this).apply {
+            textSize = 13f
+            setTextColor(0xFF7F8AA3.toInt())
+            setPadding(0, pad, 0, 0)
+        }
+        col.addView(peripheralStatus)
+
         // 注意：addView() 返回 void（Kotlin 里是 Unit），不能在它后面链式取返回值。
         // 原写法 col.addView(label(...)).also { it as TextView } 会在运行时抛
         // ClassCastException: kotlin.Unit cannot be cast to TextView —— 启动即闪退。
@@ -154,6 +174,52 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(root)
         refreshList()
+        inputManager = getSystemService(INPUT_SERVICE) as? InputManager
+        refreshPeripherals()
+        inputManager?.registerInputDeviceListener(inputListener, mainHandler)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshPeripherals()
+    }
+
+    override fun onDestroy() {
+        try { inputManager?.unregisterInputDeviceListener(inputListener) } catch (_: Exception) {}
+        super.onDestroy()
+    }
+
+    private fun refreshPeripherals() {
+        if (!::peripheralStatus.isInitialized) return
+        val im = inputManager ?: return
+        val pads = ArrayList<String>()
+        var mice = 0
+        var kbs = 0
+        for (id in im.inputDeviceIds) {
+            val dev = im.getInputDevice(id) ?: continue
+            if (dev.isVirtual) continue
+            if (GamepadHandler.isGamepadDevice(dev)) {
+                pads.add(dev.name ?: "Xbox 手柄")
+            } else {
+                val src = dev.sources
+                val isMouse = (src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                    ((src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD &&
+                        (src and InputDevice.SOURCE_TOUCHSCREEN) != InputDevice.SOURCE_TOUCHSCREEN)
+                if (isMouse) mice++
+            }
+            if (dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) kbs++
+        }
+        val parts = ArrayList<String>()
+        if (pads.isNotEmpty()) parts.add("手柄(${pads.joinToString(" / ")})")
+        if (mice > 0) parts.add("鼠标/触控板")
+        if (kbs > 0) parts.add("物理键盘")
+        if (parts.isEmpty()) {
+            peripheralStatus.text = "当前外设：未检测到外接键鼠或 Xbox 手柄"
+            peripheralStatus.setTextColor(0xFF7F8AA3.toInt())
+        } else {
+            peripheralStatus.text = "已检测到外设：${parts.joinToString(" · ")}（连接后自动直通）"
+            peripheralStatus.setTextColor(0xFF6AE3A5.toInt())
+        }
     }
 
     private fun refreshList() {

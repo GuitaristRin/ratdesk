@@ -110,6 +110,15 @@ object CheckMain {
             ds.keyUp(0xA0)
             check("keyboard", !ds.closed, "lshift down/up 已发送")
 
+            // 虚拟 Xbox 手柄链路自测（pad_add → pad → pad_del）
+            ds.gamepadAdd(0, "CheckMain Xbox Pad")
+            Thread.sleep(200)
+            ds.gamepadState(0, 0x1000, 128, 64, 8000, -4000, 0, 0)
+            Thread.sleep(100)
+            ds.gamepadState(0, 0, 0, 0, 0, 0, 0, 0)
+            ds.gamepadRemove(0)
+            check("gamepad", !ds.closed, "pad_add/pad/pad_del 已发送")
+
             // 画质切换 + 重同步
             ds.setQuality("fluent")
             Thread.sleep(800)

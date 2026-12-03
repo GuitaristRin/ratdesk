@@ -34,6 +34,8 @@ class DesktopSession(
         fun onResumed(s: DesktopSession) {}
         fun onCursor(s: DesktopSession, shape: String) {}
         fun onCursorState(s: DesktopSession, shape: String, x: Int, y: Int, visible: Boolean) {}
+        fun onGamepadStatus(s: DesktopSession, slot: Int, ok: Boolean, backend: String, msg: String) {}
+        fun onRumble(s: DesktopSession, slot: Int, largeMotor: Int, smallMotor: Int) {}
         fun onClip(s: DesktopSession, text: String) {}
         fun onEnded(s: DesktopSession, msg: String) {}
         fun onError(s: DesktopSession, err: String) {}
@@ -107,6 +109,10 @@ class DesktopSession(
     private sealed class OutItem {
         class AbsMove(var x: Int, var y: Int) : OutItem()
         class RelMove(var dx: Int, var dy: Int) : OutItem()
+        class PadState(
+            val id: Int, var buttons: Int, var lt: Int, var rt: Int,
+            var lx: Int, var ly: Int, var rx: Int, var ry: Int,
+        ) : OutItem()
         class Raw(val json: JsonObject) : OutItem()
     }
     private val qLock = ReentrantLock()
@@ -220,6 +226,12 @@ class DesktopSession(
                             put("op", "mr"); put("dx", item.dx); put("dy", item.dy)
                         })
                     }
+                    is OutItem.PadState -> batch.add(buildJsonObject {
+                        put("op", "pad"); put("id", item.id); put("b", item.buttons)
+                        put("lt", item.lt); put("rt", item.rt)
+                        put("lx", item.lx); put("ly", item.ly)
+                        put("rx", item.rx); put("ry", item.ry)
+                    })
                     is OutItem.Raw -> batch.add(item.json)
                 }
             }
@@ -244,7 +256,7 @@ class DesktopSession(
         try {
             input.sendJson(obj)
             val op = obj["op"]?.toString()?.trim('"')
-            if (op != "mm" && op != "mr") {
+            if (op != "mm" && op != "mr" && op != "pad") {
                 System.err.println("RatDeskIn: sent: $obj")
             }
         } catch (e: Exception) {
@@ -329,6 +341,38 @@ class DesktopSession(
         put("op", "ku"); put("vk", vk)
     })
 
+    /** 接入虚拟 Xbox 360 手柄（slot: 0..3）。 */
+    fun gamepadAdd(id: Int, name: String = "") = enqueue(buildJsonObject {
+        put("op", "pad_add"); put("id", id); put("name", name)
+    })
+
+    /** 拔出虚拟 Xbox 360 手柄。 */
+    fun gamepadRemove(id: Int) = enqueue(buildJsonObject {
+        put("op", "pad_del"); put("id", id)
+    })
+
+    /**
+     * 发送 Xbox 360 手柄状态快照：
+     * - buttons: XUSB 位掩码；lt/rt: 0..255；lx/ly/rx/ry: -32768..32767（ly/ry 向上为正）。
+     * - 仅在队尾同槽位且按键位掩码未变时覆盖摇杆/扳机，防止快速连点被吞。
+     */
+    fun gamepadState(
+        id: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int
+    ) {
+        if (closed) return
+        qLock.withLock {
+            val tail = outQueue.lastOrNull()
+            if (tail is OutItem.PadState && tail.id == id && tail.buttons == buttons) {
+                tail.lt = lt; tail.rt = rt
+                tail.lx = lx; tail.ly = ly
+                tail.rx = rx; tail.ry = ry
+            } else {
+                outQueue.addLast(OutItem.PadState(id, buttons, lt, rt, lx, ly, rx, ry))
+            }
+            qCond.signalAll()
+        }
+    }
+
     fun setQuality(q: String) = enqueue(buildJsonObject {
         put("op", "quality"); put("q", q)
     })
@@ -386,6 +430,17 @@ class DesktopSession(
                 listener?.onCursor(this, cursorShape)
             }
             "clip" -> listener?.onClip(this, s("text"))
+            "pad_status" -> {
+                val id = m["id"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val ok = m["ok"]?.toString()?.trim('"') == "true"
+                listener?.onGamepadStatus(this, id, ok, s("backend"), s("msg"))
+            }
+            "rumble" -> {
+                val id = m["id"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val lm = m["lm"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val sm = m["sm"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                listener?.onRumble(this, id, lm, sm)
+            }
             "paused" -> {
                 paused = Pair(s("reason").ifEmpty { "paused" }, s("msg"))
                 listener?.onPaused(this, paused!!.first, paused!!.second)
