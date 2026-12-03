@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.17"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.18"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -671,6 +671,11 @@ def _platform_caps():
     点了由服务端报错），向后兼容。
     """
     plat = "win" if os.name == "nt" else ("x11" if _X11_OK else "cli")
+    gp_ok = False
+    try:
+        gp_ok = gamepad_backend_info()[1]
+    except Exception:
+        pass
     return {
         "platform": plat,
         "desktop": _DESKTOP_OK or _X11_OK,
@@ -678,6 +683,7 @@ def _platform_caps():
         "exec": True,
         "clip": os.name == "nt" or _X11_OK,
         "msg": os.name == "nt" or _X11_OK,
+        "gamepad": gp_ok,
     }
 
 
@@ -3316,6 +3322,462 @@ else:
         raise RuntimeError("仅 Windows RDP 会话支持切换到物理控制台")
 
 
+# ---- 虚拟 Xbox 360 手柄后端（Windows: 纯 ctypes 直连 ViGEmBus；Linux: /dev/uinput） ----
+
+if os.name == "nt":
+    import ctypes as _vct
+    from ctypes import wintypes as _vwt
+
+    _vk32 = _vct.WinDLL("kernel32", use_last_error=True)
+    _vsa = _vct.WinDLL("setupapi", use_last_error=True)
+    _VVP = _vct.c_void_p
+    _V_INVALID_HANDLE = (1 << (_vct.sizeof(_VVP) * 8)) - 1
+
+    class _VG_GUID(_vct.Structure):
+        _fields_ = [("Data1", _vwt.DWORD), ("Data2", _vwt.WORD),
+                    ("Data3", _vwt.WORD), ("Data4", _vct.c_ubyte * 8)]
+
+    class _VG_SP_IF(_vct.Structure):
+        _fields_ = [("cbSize", _vwt.DWORD), ("InterfaceClassGuid", _VG_GUID),
+                    ("Flags", _vwt.DWORD), ("Reserved", _vct.c_size_t)]
+
+    class _VG_OVERLAPPED(_vct.Structure):
+        _fields_ = [("Internal", _vct.c_size_t), ("InternalHigh", _vct.c_size_t),
+                    ("Offset", _vwt.DWORD), ("OffsetHigh", _vwt.DWORD),
+                    ("hEvent", _VVP)]
+
+    class _VG_CHECK_VER(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("Version", _vwt.ULONG)]
+
+    class _VG_PLUGIN(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("TargetType", _vwt.ULONG), ("VendorId", _vwt.USHORT),
+                    ("ProductId", _vwt.USHORT)]
+
+    class _VG_SERIAL(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG)]
+
+    class _VG_XUSB_REPORT(_vct.Structure):
+        _fields_ = [("wButtons", _vwt.USHORT), ("bLeftTrigger", _vct.c_ubyte),
+                    ("bRightTrigger", _vct.c_ubyte), ("sThumbLX", _vct.c_short),
+                    ("sThumbLY", _vct.c_short), ("sThumbRX", _vct.c_short),
+                    ("sThumbRY", _vct.c_short)]
+
+    class _VG_XUSB_SUBMIT(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("Report", _VG_XUSB_REPORT)]
+
+    class _VG_XUSB_NOTIFY(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("LargeMotor", _vct.c_ubyte), ("SmallMotor", _vct.c_ubyte),
+                    ("LedNumber", _vct.c_ubyte)]
+
+    # {96E42B22-F5E9-42F8-B043-ED0F932F014F} — ViGEmBus 设备接口 GUID
+    _VG_BUS_GUID = _VG_GUID(
+        0x96E42B22, 0xF5E9, 0x42F8,
+        (_vct.c_ubyte * 8)(0xB0, 0x43, 0xED, 0x0F, 0x93, 0x2F, 0x01, 0x4F))
+
+    def _vg_ioctl(fn, access):
+        # FILE_DEVICE_BUS_EXTENDER (0x2A), METHOD_BUFFERED (0)
+        return (0x0000002A << 16) | (access << 14) | (fn << 2)
+
+    _VG_IOCTL_PLUGIN = _vg_ioctl(0x801 + 0x000, 0x0002)
+    _VG_IOCTL_UNPLUG = _vg_ioctl(0x801 + 0x001, 0x0002)
+    _VG_IOCTL_CHECK_VER = _vg_ioctl(0x801 + 0x002, 0x0002)
+    _VG_IOCTL_WAIT_READY = _vg_ioctl(0x801 + 0x003, 0x0002)
+    _VG_IOCTL_XUSB_NOTIFY = _vg_ioctl(0x801 + 0x200, 0x0003)
+    _VG_IOCTL_XUSB_SUBMIT = _vg_ioctl(0x801 + 0x201, 0x0002)
+
+    _vsa.SetupDiGetClassDevsW.restype = _VVP
+    _vsa.SetupDiGetClassDevsW.argtypes = [_vct.POINTER(_VG_GUID), _vwt.LPCWSTR, _VVP, _vwt.DWORD]
+    _vsa.SetupDiEnumDeviceInterfaces.restype = _vwt.BOOL
+    _vsa.SetupDiEnumDeviceInterfaces.argtypes = [_VVP, _VVP, _vct.POINTER(_VG_GUID), _vwt.DWORD, _VVP]
+    _vsa.SetupDiGetDeviceInterfaceDetailW.restype = _vwt.BOOL
+    _vsa.SetupDiGetDeviceInterfaceDetailW.argtypes = [_VVP, _VVP, _VVP, _vwt.DWORD, _vct.POINTER(_vwt.DWORD), _VVP]
+    _vsa.SetupDiDestroyDeviceInfoList.argtypes = [_VVP]
+
+    _vk32.CreateFileW.restype = _VVP
+    _vk32.CreateFileW.argtypes = [_vwt.LPCWSTR, _vwt.DWORD, _vwt.DWORD, _VVP, _vwt.DWORD, _vwt.DWORD, _VVP]
+    _vk32.DeviceIoControl.restype = _vwt.BOOL
+    _vk32.DeviceIoControl.argtypes = [_VVP, _vwt.DWORD, _VVP, _vwt.DWORD, _VVP, _vwt.DWORD,
+                                      _vct.POINTER(_vwt.DWORD), _vct.POINTER(_VG_OVERLAPPED)]
+    _vk32.GetOverlappedResult.restype = _vwt.BOOL
+    _vk32.GetOverlappedResult.argtypes = [_VVP, _vct.POINTER(_VG_OVERLAPPED), _vct.POINTER(_vwt.DWORD), _vwt.BOOL]
+    _vk32.CreateEventW.restype = _VVP
+    _vk32.CreateEventW.argtypes = [_VVP, _vwt.BOOL, _vwt.BOOL, _vwt.LPCWSTR]
+    _vk32.SetEvent.argtypes = [_VVP]
+    _vk32.ResetEvent.argtypes = [_VVP]
+    _vk32.WaitForSingleObject.restype = _vwt.DWORD
+    _vk32.WaitForSingleObject.argtypes = [_VVP, _vwt.DWORD]
+    _vk32.WaitForMultipleObjects.restype = _vwt.DWORD
+    _vk32.WaitForMultipleObjects.argtypes = [_vwt.DWORD, _vct.POINTER(_VVP), _vwt.BOOL, _vwt.DWORD]
+    _vk32.CancelIoEx.restype = _vwt.BOOL
+    _vk32.CancelIoEx.argtypes = [_VVP, _vct.POINTER(_VG_OVERLAPPED)]
+    _vk32.CloseHandle.argtypes = [_VVP]
+
+    def _vigem_find_paths():
+        """枚举本机所有已启用的 ViGEmBus 设备路径。"""
+        paths = []
+        dev_info = _vsa.SetupDiGetClassDevsW(_vct.byref(_VG_BUS_GUID), None, None, 0x02 | 0x10)
+        if not dev_info or dev_info == _V_INVALID_HANDLE:
+            return paths
+        try:
+            idx = 0
+            if_data = _VG_SP_IF()
+            if_data.cbSize = _vct.sizeof(_VG_SP_IF)
+            cb_detail = 8 if _vct.sizeof(_VVP) == 8 else 6
+            while _vsa.SetupDiEnumDeviceInterfaces(dev_info, None, _vct.byref(_VG_BUS_GUID),
+                                                   idx, _vct.byref(if_data)):
+                idx += 1
+                req = _vwt.DWORD(0)
+                _vsa.SetupDiGetDeviceInterfaceDetailW(dev_info, _vct.byref(if_data), None, 0,
+                                                      _vct.byref(req), None)
+                if req.value <= 4:
+                    continue
+                buf = _vct.create_string_buffer(req.value)
+                struct.pack_into("<I", buf, 0, cb_detail)
+                if _vsa.SetupDiGetDeviceInterfaceDetailW(dev_info, _vct.byref(if_data), buf,
+                                                         req.value, None, None):
+                    paths.append(_vct.wstring_at(_vct.addressof(buf) + 4))
+        finally:
+            _vsa.SetupDiDestroyDeviceInfoList(dev_info)
+        return paths
+
+    def gamepad_backend_info():
+        if _vigem_find_paths():
+            return "vigem", True, "ViGEmBus 虚拟 Xbox 手柄驱动可用"
+        return "none", False, "未检测到 ViGEmBus 驱动，请在被控端安装 ViGEmBus"
+
+    class _GamepadSession:
+        """单会话虚拟 Xbox 360 手柄管理器（最多 4 路，基于 ViGEmBus 原生 IOCTL）。"""
+
+        def __init__(self, on_rumble=None):
+            self._lock = threading.Lock()
+            self._hbus = None
+            self._ev = None
+            self._slots = {}            # slot(0..3) -> {"serial": int, "stop": HANDLE, "thr": Thread}
+            self._on_rumble = on_rumble
+            self._failed_msg = None
+
+        def _ioctl(self, code, in_buf, out_buf=None, timeout_ms=5000):
+            if not self._hbus or not self._ev:
+                return False, 6
+            _vk32.ResetEvent(self._ev)
+            ov = _VG_OVERLAPPED()
+            ov.hEvent = self._ev
+            xfer = _vwt.DWORD(0)
+            out_p = _vct.byref(out_buf) if out_buf is not None else None
+            out_sz = _vct.sizeof(out_buf) if out_buf is not None else 0
+            ok = _vk32.DeviceIoControl(self._hbus, code, _vct.byref(in_buf), _vct.sizeof(in_buf),
+                                       out_p, out_sz, _vct.byref(xfer), _vct.byref(ov))
+            if not ok:
+                err = _vct.get_last_error()
+                if err != 997:                      # ERROR_IO_PENDING
+                    return False, err
+            wr = _vk32.WaitForSingleObject(self._ev, timeout_ms)
+            if wr != 0:
+                _vk32.CancelIoEx(self._hbus, _vct.byref(ov))
+                return False, 1460                  # ERROR_TIMEOUT
+            if not _vk32.GetOverlappedResult(self._hbus, _vct.byref(ov), _vct.byref(xfer), False):
+                return False, _vct.get_last_error()
+            return True, 0
+
+        def _ensure_bus(self):
+            if self._hbus:
+                return True, ""
+            paths = _vigem_find_paths()
+            if not paths:
+                return False, "未检测到 ViGEmBus 驱动，请在被控端安装 ViGEmBus"
+            ev = _vk32.CreateEventW(None, True, False, None)
+            if not ev:
+                return False, "CreateEvent 失败"
+            flags = 0x80 | 0x20000000 | 0x80000000 | 0x40000000   # NORMAL|NO_BUFFERING|WRITE_THROUGH|OVERLAPPED
+            for p in paths:
+                h = _vk32.CreateFileW(p, 0x80000000 | 0x40000000, 1 | 2, None, 3, flags, None)
+                if not h or h == _V_INVALID_HANDLE:
+                    continue
+                self._hbus, self._ev = h, ev
+                ver = _VG_CHECK_VER(_vct.sizeof(_VG_CHECK_VER), 0x0001)
+                ok, _err = self._ioctl(_VG_IOCTL_CHECK_VER, ver, timeout_ms=2000)
+                if ok:
+                    return True, ""
+                _vk32.CloseHandle(h)
+                self._hbus = None
+            _vk32.CloseHandle(ev)
+            self._ev = None
+            return False, "无法打开或校验 ViGEmBus 设备（驱动版本不匹配或无权限）"
+
+        def _rumble_loop(self, slot, serial, stop_ev):
+            io_ev = _vk32.CreateEventW(None, True, False, None)
+            if not io_ev:
+                return
+            waits = (_VVP * 2)(stop_ev, io_ev)
+            last = (0, 0)
+            try:
+                while True:
+                    hbus = self._hbus
+                    if not hbus:
+                        break
+                    _vk32.ResetEvent(io_ev)
+                    ov = _VG_OVERLAPPED()
+                    ov.hEvent = io_ev
+                    req = _VG_XUSB_NOTIFY(_vct.sizeof(_VG_XUSB_NOTIFY), serial, 0, 0, 0)
+                    xfer = _vwt.DWORD(0)
+                    ok = _vk32.DeviceIoControl(
+                        hbus, _VG_IOCTL_XUSB_NOTIFY, _vct.byref(req), req.Size,
+                        _vct.byref(req), req.Size, _vct.byref(xfer), _vct.byref(ov))
+                    if not ok and _vct.get_last_error() != 997:
+                        break
+                    wr = _vk32.WaitForMultipleObjects(2, waits, False, 0xFFFFFFFF)
+                    if wr == 0:
+                        _vk32.CancelIoEx(hbus, _vct.byref(ov))
+                        break
+                    if wr != 1:
+                        break
+                    if not _vk32.GetOverlappedResult(hbus, _vct.byref(ov), _vct.byref(xfer), False):
+                        break
+                    pair = (int(req.LargeMotor), int(req.SmallMotor))
+                    if pair != last and self._on_rumble:
+                        last = pair
+                        try:
+                            self._on_rumble(slot, pair[0], pair[1])
+                        except Exception:
+                            pass
+            finally:
+                _vk32.CloseHandle(io_ev)
+
+        def add(self, slot, name=""):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                if slot in self._slots:
+                    return True, "vigem", "虚拟 Xbox 手柄 #%d 已就绪" % (slot + 1)
+                ok, err_msg = self._ensure_bus()
+                if not ok:
+                    self._failed_msg = err_msg
+                    return False, "none", err_msg
+                serial = 0
+                for cand in range(1, 17):
+                    pl = _VG_PLUGIN(_vct.sizeof(_VG_PLUGIN), cand, 0, 0x045E, 0x028E)
+                    pok, _ = self._ioctl(_VG_IOCTL_PLUGIN, pl, timeout_ms=3000)
+                    if pok:
+                        wr = _VG_SERIAL(_vct.sizeof(_VG_SERIAL), cand)
+                        wok, werr = self._ioctl(_VG_IOCTL_WAIT_READY, wr, timeout_ms=5000)
+                        if wok or werr == 87:        # 87 = ERROR_INVALID_PARAMETER (pre-1.17)
+                            serial = cand
+                            break
+                        self._ioctl(_VG_IOCTL_UNPLUG, wr, timeout_ms=2000)
+                if not serial:
+                    return False, "vigem", "ViGEmBus 无空闲虚拟手柄槽位"
+                stop_ev = _vk32.CreateEventW(None, True, False, None)
+                thr = None
+                if stop_ev and self._on_rumble:
+                    thr = threading.Thread(
+                        target=self._rumble_loop, args=(slot, serial, stop_ev),
+                        daemon=True, name="ratdesk-xusb-rumble-%d" % slot)
+                    thr.start()
+                self._slots[slot] = {"serial": serial, "stop": stop_ev, "thr": thr}
+                self._failed_msg = None
+                _log("虚拟 Xbox 360 手柄已接入: slot=%d serial=%d (%s)" % (slot, serial, name or "Xbox"))
+                return True, "vigem", "虚拟 Xbox 360 手柄 #%d 已接入" % (slot + 1)
+
+        def update(self, slot, buttons, lt, rt, lx, ly, rx, ry):
+            slot = max(0, min(3, int(slot)))
+            if slot not in self._slots:
+                if self._failed_msg:
+                    return False
+                ok, _be, _msg = self.add(slot)
+                if not ok:
+                    return False
+            with self._lock:
+                info = self._slots.get(slot)
+                if not info:
+                    return False
+                sub = _VG_XUSB_SUBMIT()
+                sub.Size = _vct.sizeof(_VG_XUSB_SUBMIT)
+                sub.SerialNo = info["serial"]
+                sub.Report.wButtons = int(buttons) & 0xFFFF
+                sub.Report.bLeftTrigger = max(0, min(255, int(lt)))
+                sub.Report.bRightTrigger = max(0, min(255, int(rt)))
+                sub.Report.sThumbLX = max(-32768, min(32767, int(lx)))
+                sub.Report.sThumbLY = max(-32768, min(32767, int(ly)))
+                sub.Report.sThumbRX = max(-32768, min(32767, int(rx)))
+                sub.Report.sThumbRY = max(-32768, min(32767, int(ry)))
+                ok, _ = self._ioctl(_VG_IOCTL_XUSB_SUBMIT, sub, timeout_ms=500)
+                return ok
+
+        def reset_all(self):
+            for s in list(self._slots.keys()):
+                try:
+                    self.update(s, 0, 0, 0, 0, 0, 0, 0)
+                except Exception:
+                    pass
+
+        def remove(self, slot):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                info = self._slots.pop(slot, None)
+                if not info:
+                    return
+                if info.get("stop"):
+                    _vk32.SetEvent(info["stop"])
+                try:
+                    un = _VG_SERIAL(_vct.sizeof(_VG_SERIAL), info["serial"])
+                    self._ioctl(_VG_IOCTL_UNPLUG, un, timeout_ms=2000)
+                except Exception:
+                    pass
+                thr = info.get("thr")
+                if thr and thr.is_alive():
+                    thr.join(timeout=0.5)
+                if info.get("stop"):
+                    _vk32.CloseHandle(info["stop"])
+                _log("虚拟 Xbox 360 手柄已拔出: slot=%d serial=%d" % (slot, info["serial"]))
+
+        def close(self):
+            for s in list(self._slots.keys()):
+                self.remove(s)
+            with self._lock:
+                if self._hbus:
+                    try:
+                        _vk32.CloseHandle(self._hbus)
+                    except Exception:
+                        pass
+                    self._hbus = None
+                if self._ev:
+                    try:
+                        _vk32.CloseHandle(self._ev)
+                    except Exception:
+                        pass
+                    self._ev = None
+
+else:
+    def gamepad_backend_info():
+        if os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK):
+            return "uinput", True, "/dev/uinput 虚拟 Xbox 手柄可用"
+        return "none", False, "未找到可写的 /dev/uinput（需加载 uinput 模块并赋予写权限）"
+
+    class _GamepadSession:
+        """Linux 虚拟 Xbox 360 手柄管理器（纯标准库 fcntl + /dev/uinput）。"""
+
+        _UI_SET_EVBIT = 0x40045564
+        _UI_SET_KEYBIT = 0x40045565
+        _UI_SET_ABSBIT = 0x40045567
+        _UI_DEV_CREATE = 0x5501
+        _UI_DEV_DESTROY = 0x5502
+        _EV_SYN, _EV_KEY, _EV_ABS = 0x00, 0x01, 0x03
+        # XUSB 位掩码 → Linux BTN_*（不含十字键，十字键走 ABS_HAT0X/Y）
+        _BTN_MAP = (
+            (0x1000, 0x130), (0x2000, 0x131), (0x4000, 0x133), (0x8000, 0x134),
+            (0x0100, 0x136), (0x0200, 0x137), (0x0020, 0x13A), (0x0010, 0x13B),
+            (0x0400, 0x13C), (0x0040, 0x13D), (0x0080, 0x13E),
+        )
+        # ABS_X=0, ABS_Y=1, ABS_Z=2(LT), ABS_RX=3, ABS_RY=4, ABS_RZ=5(RT), HAT0X=16, HAT0Y=17
+        _ABS_RANGES = {
+            0: (-32768, 32767), 1: (-32768, 32767), 2: (0, 255),
+            3: (-32768, 32767), 4: (-32768, 32767), 5: (0, 255),
+            16: (-1, 1), 17: (-1, 1),
+        }
+
+        def __init__(self, on_rumble=None):
+            self._lock = threading.Lock()
+            self._slots = {}
+            self._failed_msg = None
+
+        def add(self, slot, name=""):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                if slot in self._slots:
+                    return True, "uinput", "虚拟 Xbox 手柄 #%d 已就绪" % (slot + 1)
+                try:
+                    import fcntl
+                    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as e:
+                    self._failed_msg = "打开 /dev/uinput 失败: %s" % e
+                    return False, "none", self._failed_msg
+                try:
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_SYN)
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_KEY)
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_ABS)
+                    for _, code in self._BTN_MAP:
+                        fcntl.ioctl(fd, self._UI_SET_KEYBIT, code)
+                    absmax, absmin, absfuzz, absflat = [0] * 64, [0] * 64, [0] * 64, [0] * 64
+                    for ac, (lo, hi) in self._ABS_RANGES.items():
+                        fcntl.ioctl(fd, self._UI_SET_ABSBIT, ac)
+                        absmin[ac], absmax[ac] = lo, hi
+                    dev_name = b"Microsoft X-Box 360 pad"[:79].ljust(80, b"\x00")
+                    uud = struct.pack(
+                        "<80sHHHHI64i64i64i64i",
+                        dev_name, 0x0003, 0x045E, 0x028E, 0x0110, 0,
+                        *absmax, *absmin, *absfuzz, *absflat)
+                    os.write(fd, uud)
+                    fcntl.ioctl(fd, self._UI_DEV_CREATE)
+                except OSError as e:
+                    os.close(fd)
+                    self._failed_msg = "创建 uinput 手柄失败: %s" % e
+                    return False, "none", self._failed_msg
+                self._slots[slot] = fd
+                self._failed_msg = None
+                _log("Linux 虚拟 Xbox 360 手柄已接入: slot=%d (%s)" % (slot, name or "Xbox"))
+                return True, "uinput", "虚拟 Xbox 360 手柄 #%d 已接入" % (slot + 1)
+
+        def update(self, slot, buttons, lt, rt, lx, ly, rx, ry):
+            slot = max(0, min(3, int(slot)))
+            if slot not in self._slots:
+                if self._failed_msg:
+                    return False
+                if not self.add(slot)[0]:
+                    return False
+            with self._lock:
+                fd = self._slots.get(slot)
+                if fd is None:
+                    return False
+                b = int(buttons) & 0xFFFF
+                evs = []
+                for mask, code in self._BTN_MAP:
+                    evs.append((self._EV_KEY, code, 1 if (b & mask) else 0))
+                hat_x = (1 if (b & 0x0008) else 0) - (1 if (b & 0x0004) else 0)
+                hat_y = (1 if (b & 0x0002) else 0) - (1 if (b & 0x0001) else 0)
+                # Linux xpad 约定 ABS_Y/RY 向上为负，与 XInput 相反
+                ly_l = max(-32768, min(32767, -int(ly)))
+                ry_l = max(-32768, min(32767, -int(ry)))
+                for ac, val in (
+                    (0, max(-32768, min(32767, int(lx)))), (1, ly_l),
+                    (2, max(0, min(255, int(lt)))),
+                    (3, max(-32768, min(32767, int(rx)))), (4, ry_l),
+                    (5, max(0, min(255, int(rt)))),
+                    (16, hat_x), (17, hat_y),
+                ):
+                    evs.append((self._EV_ABS, ac, val))
+                evs.append((self._EV_SYN, 0, 0))
+                try:
+                    os.write(fd, b"".join(struct.pack("@llHHi", 0, 0, t, c, v) for t, c, v in evs))
+                    return True
+                except OSError:
+                    return False
+
+        def reset_all(self):
+            for s in list(self._slots.keys()):
+                self.update(s, 0, 0, 0, 0, 0, 0, 0)
+
+        def remove(self, slot):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                fd = self._slots.pop(slot, None)
+                if fd is not None:
+                    try:
+                        import fcntl
+                        fcntl.ioctl(fd, self._UI_DEV_DESTROY)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+
+        def close(self):
+            for s in list(self._slots.keys()):
+                self.remove(s)
+
+
 _QPC_HZ = _qpc_freq()
 
 
@@ -3541,6 +4003,7 @@ def desktop_stream_loop(tls, rec):
         tls.settimeout(20)
         wake = rec.setdefault("wake", threading.Event())
         ack_ev = rec.setdefault("ack_ev", threading.Event())
+        ev_q = rec.setdefault("stream_events", queue.Queue())
         use_ack = bool(rec.get("use_ack"))
         sent_seq = 0
         max_inflight = 2           # 在途帧窗口：满管线同时把排队延迟锁死在 1~2 帧内
@@ -3707,6 +4170,11 @@ def desktop_stream_loop(tls, rec):
                 if txt is not None and txt != clip_last:
                     clip_last = txt
                     send_msg(tls, {"op": "clip", "text": txt})
+            while True:
+                try:
+                    send_msg(tls, ev_q.get_nowait())
+                except queue.Empty:
+                    break
             if not rects:
                 idle = min(idle * 1.6 + 0.004, 0.05)
                 changed_last = False
@@ -3799,10 +4267,20 @@ def _notify_stream_end(tls, msg):
 
 
 def desktop_input_loop(tls, rec):
-    """远程桌面输入：收控制端键鼠事件并注入；唤醒画面流；仅查看模式忽略注入。"""
+    """远程桌面输入：收控制端键鼠/Xbox 手柄事件并注入；唤醒画面流；仅查看模式忽略注入。"""
+    wake = rec.setdefault("wake", threading.Event())
+    ev_q = rec.setdefault("stream_events", queue.Queue())
+
+    def _push_stream(msg):
+        ev_q.put(msg)
+        wake.set()
+
+    def _on_rumble(slot, lm, sm):
+        _push_stream({"op": "rumble", "id": slot, "lm": lm, "sm": sm})
+
+    pads = _GamepadSession(on_rumble=_on_rumble)
     try:
         tls.settimeout(1800)
-        wake = rec.setdefault("wake", threading.Event())
         ack_ev = rec.setdefault("ack_ev", threading.Event())
         down = set()                      # 远端仍处于按下状态的按键，失焦时统一释放
         while True:
@@ -3834,7 +4312,7 @@ def desktop_input_loop(tls, rec):
                     rec["resync"] = True            # 流循环据此强制发全帧
                     wake.set()
                 continue
-            if op == "release":           # 控制端窗口失焦：松开所有键和鼠标键
+            if op == "release":           # 控制端窗口失焦：松开所有键、鼠标键与手柄输入
                 for vk in list(down):
                     try:
                         inject_key(vk, up=True)
@@ -3846,6 +4324,7 @@ def desktop_input_loop(tls, rec):
                         inject_button(btn, False)
                     except Exception:
                         pass
+                pads.reset_all()
                 continue
             if op == "clip":
                 if not rec.get("ro"):
@@ -3858,10 +4337,19 @@ def desktop_input_loop(tls, rec):
             if op == "view":
                 rec["ro"] = bool(m.get("ro"))
                 continue
+            if op == "pad_del":
+                pads.remove(int(m.get("id") or 0))
+                continue
             if rec.get("ro"):
                 continue
-            if rec.get("paused") and op in ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku"):
-                continue        # 画面暂停时看不到远端，注入键鼠等于盲操作，屏蔽掉
+            if op == "pad_add":
+                slot = max(0, min(3, int(m.get("id") or 0)))
+                ok, backend, msg = pads.add(slot, str(m.get("name") or ""))
+                _push_stream({"op": "pad_status", "id": slot, "ok": ok,
+                              "backend": backend, "msg": msg})
+                continue
+            if rec.get("paused") and op in ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad"):
+                continue        # 画面暂停时看不到远端，注入键鼠/手柄等于盲操作，屏蔽掉
             try:
                 if op == "mm":
                     # 控制端发来的是"当前显示器画面内"的坐标；还原成虚拟屏坐标。
@@ -3898,6 +4386,13 @@ def desktop_input_loop(tls, rec):
                             down.add(vk)
                         else:
                             down.discard(vk)
+                elif op == "pad":       # Xbox 360 虚拟手柄状态帧
+                    slot = max(0, min(3, int(m.get("id") or 0)))
+                    pads.update(slot,
+                                int(m.get("b") or 0),
+                                int(m.get("lt") or 0), int(m.get("rt") or 0),
+                                int(m.get("lx") or 0), int(m.get("ly") or 0),
+                                int(m.get("rx") or 0), int(m.get("ry") or 0))
                 else:
                     continue
                 wake.set()
@@ -3913,6 +4408,10 @@ def desktop_input_loop(tls, rec):
         try:
             rec.get("ack_ev") and rec["ack_ev"].set()
             rec.get("wake") and rec["wake"].set()
+        except Exception:
+            pass
+        try:
+            pads.close()
         except Exception:
             pass
         try:
@@ -5072,7 +5571,7 @@ class DesktopSession:
     只把 dirty 矩形从缓冲搬到显示面（GDI DIB 或 Tk 图像）。
     """
 
-    INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku")
+    INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
         r = cli.call("desktop_begin", quality=quality, ack=True)
