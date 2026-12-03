@@ -4,11 +4,16 @@
 实时远程桌面（画面 + 键鼠）、满速文件传输、终端、剪贴板互通。
 Windows / Linux(X11) 双平台互控，**安卓端**可控制所有平台。
 
+## Windows 新版管理界面
+
+从源码构建新版桌面应用后，运行 `frontend/native/publish/RatDesk.exe`（或双击 [frontend/launch-desktop.cmd](frontend/launch-desktop.cmd)）。Vue 界面直接管理本地主机簿，不回退到旧 Tkinter 界面；本机共享可由新窗口主动启动/停止，真实控制端会话尚未迁移。构建、测试和当前边界见 [frontend/README.md](frontend/README.md)。以下原协议和独立 CLI 使用说明保持兼容。
+
 ## 仓库结构
 
 | 目录 | 内容 |
 |---|---|
 | [`pc/`](pc/) | Windows / Linux 被控端 + 控制端：`ratdesk.py` 单文件（纯 Python 标准库，~8600 行） |
+| [`frontend/`](frontend/) | Windows Vue 原生管理界面与本地主机簿适配层 |
 | [`android/`](android/) | 安卓控制端：纯 Kotlin，协议与 PC 端逐字节兼容 |
 
 ## 快速开始
