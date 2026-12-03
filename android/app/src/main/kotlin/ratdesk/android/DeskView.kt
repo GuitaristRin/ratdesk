@@ -71,7 +71,7 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     private var renderThread: Thread? = null
     @Volatile private var surfaceReady = false
 
-    // ---- 触控模式 / 虚拟鼠标 ----
+    // ---- 触控模式 / 虚拟鼠标 / 单指滑屏滚轮 ----
     var mode: Mode = Mode.MOUSE
         set(value) {
             field = value
@@ -80,6 +80,8 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
             invalidateOverlays()
             wakeRender()
         }
+    /** 鼠标模式下开启“滑滚”开关后，单指滑动也直接模拟滚轮（不移动光标）。 */
+    var scrollMode: Boolean = false
 
     /** 虚拟光标在"帧空间"的位置 */
     private var curFx = 0f
@@ -707,6 +709,12 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
     private val pointers = HashMap<Int, FloatArray>()     // id -> [x, y]
     private var leftDown = false
     private var dragging = false
+    private var doubleTapDrag = false   // 触控模式：双击按住拖动 = 左键拖拽
+    private var lastTapAt = 0L
+    private var lastTapX = 0f
+    private var lastTapY = 0f
+    private var oneScrollY = 0f         // 单指滑屏滚轮累计像素
+    private var oneScrollX = 0f
     private var longFired = false
     private var downX = 0f
     private var downY = 0f
@@ -760,6 +768,9 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                 val n = pointers.size
                 if (n == 1) {
                     dragging = false
+                    doubleTapDrag = false
+                    oneScrollY = 0f
+                    oneScrollX = 0f
                     longFired = false
                     mouseMoved = false
                     downX = ev.x
@@ -767,7 +778,12 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                     lastX = ev.x
                     lastY = ev.y
                     if (mode == Mode.TOUCH) {
-                        mainHandler.postDelayed(longPress, 450)
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapAt <= 320L && dist2(downX, downY, lastTapX, lastTapY) <= 64f * 64f) {
+                            doubleTapDrag = true
+                        } else {
+                            mainHandler.postDelayed(longPress, 450)
+                        }
                         viewToFrame(downX, downY)?.let { p ->
                             log("down -> mm(${p[0]},${p[1]})")
                             sink?.onMove(p[0], p[1])
@@ -776,8 +792,12 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                         initCursor()
                         curFxBefore = curFx      // 记录点击前光标位置，供"点哪去哪"判定
                         curFyBefore = curFy
-                        showMagnifier = true
-                        wakeRender()
+                        if (scrollMode) {
+                            viewToFrame(downX, downY)?.let { p -> sink?.onMove(p[0], p[1]) }
+                        } else {
+                            showMagnifier = true
+                            wakeRender()
+                        }
                     }
                 } else {
                     mainHandler.removeCallbacks(longPress)
@@ -813,11 +833,26 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                             mainHandler.removeCallbacks(longPress)
                         }
                         if (dragging) {
-                            viewToFrame(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
-                            if (!leftDown) {
-                                log("drag start -> md(1) at (${ev.x.toInt()},${ev.y.toInt()})")
-                                sink?.onButton(1, true); leftDown = true
+                            if (doubleTapDrag) {
+                                // 触控模式双击按住拖动 = 左键拖拽（选文字 / 拖窗口）
+                                viewToFrame(ev.x, ev.y)?.let { sink?.onMove(it[0], it[1]) }
+                                if (!leftDown) {
+                                    sink?.onButton(1, true); leftDown = true
+                                }
+                            } else {
+                                // 触控模式单指滑动 = 模拟滚轮（跟滑手机一样：上滑页面下滚，下滑页面上滚）
+                                val dx = ev.x - lastX
+                                val dy = ev.y - lastY
+                                emitTouchScroll(dx, dy)
                             }
+                        }
+                    } else if (scrollMode) {
+                        // 鼠标模式开启「滑滚」时：单指滑动直接滚屏
+                        val dx = ev.x - lastX
+                        val dy = ev.y - lastY
+                        if (dist2(downX, downY, ev.x, ev.y) > slop * slop) {
+                            mouseMoved = true
+                            emitTouchScroll(dx, dy)
                         }
                     } else {
                         val dx = ev.x - lastX
@@ -847,10 +882,12 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                                 clampPan()
                                 wakeRender()
                             } else {
+                                // 自然方向双指滚轮：手指上滑(dy<0)向下滚(-1)，手指下滑(dy>0)向上滚(+1)
                                 scrollAccum += dy
-                                while (Math.abs(scrollAccum) > 60f) {
-                                    sink?.onWheel(if (scrollAccum > 0) -1 else 1)
-                                    scrollAccum += if (scrollAccum > 0) -60f else 60f
+                                val step = 32f
+                                while (Math.abs(scrollAccum) >= step) {
+                                    sink?.onWheel(if (scrollAccum > 0) 1 else -1)
+                                    scrollAccum += if (scrollAccum > 0) -step else step
                                 }
                             }
                             twoLastCX = cx
@@ -870,6 +907,9 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
                 if (pointers.size == 1) {
                     if (mode == Mode.TOUCH) {
                         if (!longFired && !dragging) {
+                            lastTapAt = System.currentTimeMillis()
+                            lastTapX = ev.x
+                            lastTapY = ev.y
                             viewToFrame(ev.x, ev.y)?.let { p ->
                                 log("tap -> mm(${p[0]},${p[1]}) + click(1)")
                                 sink?.onMove(p[0], p[1])
@@ -915,6 +955,25 @@ class DeskView(context: Context) : SurfaceView(context), SurfaceHolder.Callback 
 
     private var lastX = 0f
     private var lastY = 0f
+
+    /** 单指滑屏 → 自然方向垂直/水平滚轮（手指上滑=页面下滚，手指下滑=页面上滚）。 */
+    private fun emitTouchScroll(dx: Float, dy: Float) {
+        val stepV = 30f
+        val stepH = 48f
+        if (Math.abs(dy) >= Math.abs(dx) * 0.7f) {
+            oneScrollY += dy
+            while (Math.abs(oneScrollY) >= stepV) {
+                sink?.onWheel(if (oneScrollY > 0) 1 else -1)
+                oneScrollY += if (oneScrollY > 0) -stepV else stepV
+            }
+        } else {
+            oneScrollX += dx
+            while (Math.abs(oneScrollX) >= stepH) {
+                sink?.onWheelH(if (oneScrollX > 0) -1 else 1)
+                oneScrollX += if (oneScrollX > 0) -stepH else stepH
+            }
+        }
+    }
 
     /** 鼠标模式：按手指位移移动虚拟光标（帧空间），并实时同步到远端。 */
     private fun moveCursorBy(dx: Float, dy: Float) {

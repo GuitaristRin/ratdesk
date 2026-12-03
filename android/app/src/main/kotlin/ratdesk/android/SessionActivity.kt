@@ -45,14 +45,17 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
     private var t0 = 0L
     private var lastFps = 0.0
 
-    // ---- 悬浮工具栏 / 鼠标模式按键 / 外设状态 / 右上角网络质量 HUD ----
-    private lateinit var toolbar: LinearLayout
+    // ---- 悬浮球导航 / 悬浮菜单 / 鼠标模式按键 / 外设状态 / 右上角网络质量 HUD ----
+    private lateinit var floatBall: TextView
+    private lateinit var floatMenu: LinearLayout
     private lateinit var mouseBar: LinearLayout
     private lateinit var netHud: NetHudView
     private lateinit var leftBtn: Button
     private lateinit var wheelBtn: Button
+    private var scrollBtn: Button? = null
     private var captureBtn: Button? = null
-    private var toolbarHideRun: Runnable? = null
+    private var ballDimRun: Runnable? = null
+    private var menuOpen = false
     private var leftLocked = false          // 左键长按锁定（拖拽用）
     private var lastStatusAt = 0L           // 状态栏上次刷新时刻
     private var firstFrameAt = 0L           // 本会话第一帧到达时刻（0=还没到）
@@ -61,6 +64,8 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
     private var extMouseCount = 0
     private var extKeyboardCount = 0
     private val gamepadHandler = GamepadHandler(this)
+    /** JPEG 解码临时缓冲（reader 线程专用，按需增长，避免每帧分配）。 */
+    private var tmpJpegPixels = IntArray(0)
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
@@ -126,10 +131,10 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         val root = FrameLayout(this)
         root.setBackgroundColor(Color.BLACK)
 
-        // ---- 远程画面：始终占满整个窗口，工具栏/面板全部悬浮在它上面 ----
+        // ---- 远程画面：始终占满整个窗口，悬浮球/菜单/HUD 浮在它上面 ----
         deskView = DeskView(this)
         deskView.sink = this
-        deskView.onTopEdgeHover = { pokeToolbar() }
+        deskView.onTopEdgeHover = null
         deskView.onExternalMouseChanged = { updateMouseBarVisibility() }
         deskView.onPointerCaptureChanged = { captured ->
             updateCaptureButton(captured)
@@ -138,7 +143,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
             if (captured) {
                 Toast.makeText(
                     this,
-                    "已锁鼠（相对模式）：支持3D视角与侧键；手指点屏幕顶部或按 Ctrl+Alt+Shift+G 解锁",
+                    "已锁鼠（相对模式）：支持3D视角与侧键；按返回键或 Ctrl+Alt+Shift+G 解锁",
                     Toast.LENGTH_LONG
                 ).show()
             } else {
@@ -148,25 +153,49 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         root.addView(deskView, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
 
-        // ---- 顶部工具栏（悬浮，3 秒无操作自动隐藏；从屏幕顶部下滑/鼠标顶边唤出） ----
-        val bar = LinearLayout(this).apply {
+        // ---- 悬浮菜单面板（点悬浮球展开，居中偏上悬浮，绝不遮挡右上角最小化/关闭键） ----
+        val menuBg = android.graphics.drawable.GradientDrawable().apply {
+            setColor(0xEB10151F.toInt())
+            cornerRadius = dp(12).toFloat()
+            setStroke(dp(1).coerceAtLeast(1), 0x884E7CFF.toInt())
+        }
+        val menu = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = menuBg
+            setPadding(pad, dp(6), pad, dp(8))
+            visibility = View.GONE
+            elevation = dp(8).toFloat()
+        }
+        // 第一行：会话状态 + 收起按钮
+        val headerRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setBackgroundColor(0xCC10151F.toInt())
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(pad, pad / 2, pad, pad / 2)
         }
         statusText = TextView(this).apply {
-            text = "连接中…"; textSize = 12f; setTextColor(0xFFC6D0E0.toInt())
+            text = "连接中…"; textSize = 11.5f; setTextColor(0xFFC6D0E0.toInt())
             maxLines = 1
         }
-        bar.addView(statusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(statusText, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        headerRow.addView(Button(this).apply {
+            text = "✕"; textSize = 12f; minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
+            setPadding(dp(8), dp(2), dp(4), dp(2))
+            setBackgroundColor(0x00000000); setTextColor(0xFF94A3B8.toInt())
+            setOnClickListener { setMenuOpen(false) }
+        })
+        menu.addView(headerRow)
 
+        // 第二行：画质 + 模式 + 功能按钮
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(4), 0, 0)
+        }
         val spinQuality = Spinner(this).apply {
             adapter = ArrayAdapter(this@SessionActivity,
                 android.R.layout.simple_spinner_dropdown_item, qualities)
             setSelection(qualities.indexOf(quality).coerceAtLeast(0))
         }
-        bar.addView(spinQuality)
+        btnRow.addView(spinQuality)
         spinQuality.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onItemSelected(p: android.widget.AdapterView<*>?, v: View?, pos: Int, id: Long) {
                 ds?.setQuality(qualities[pos])
@@ -174,63 +203,91 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
             override fun onNothingSelected(p: android.widget.AdapterView<*>?) {}
         }
 
-        fun barBtn(s: String, onClick: (View) -> Unit) =
+        fun barBtn(s: String, textColor: Int = 0xFF9FB4FF.toInt(), onClick: (View) -> Unit) =
             Button(this).apply {
-                text = s; textSize = 12f; setPadding(btnPad, 0, btnPad, 0); minWidth = 0
-                minimumWidth = 0; isAllCaps = false
-                setBackgroundColor(0x00000000); setTextColor(0xFF9FB4FF.toInt())
+                text = s; textSize = 12f; setPadding(btnPad, dp(4), btnPad, dp(4))
+                minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0; isAllCaps = false
+                setBackgroundColor(0x00000000); setTextColor(textColor)
                 setOnClickListener(onClick)
             }
         val modeBtn = barBtn("模式:鼠标") { v ->
             val next = if (deskView.mode == DeskView.Mode.MOUSE) DeskView.Mode.TOUCH else DeskView.Mode.MOUSE
             deskView.mode = next
+            if (next == DeskView.Mode.TOUCH) {
+                deskView.scrollMode = false
+                updateScrollButton()
+            }
             (v as Button).text = if (next == DeskView.Mode.MOUSE) "模式:鼠标" else "模式:触控"
             updateMouseBarVisibility()
             Toast.makeText(
                 this,
-                if (next == DeskView.Mode.MOUSE) "鼠标模式：拖动移动光标，轻点=左键" else "触控模式：手指直接点画面",
+                if (next == DeskView.Mode.MOUSE) "鼠标模式：拖动移光标，轻点左键，双指或点「滑滚」滚屏"
+                else "触控模式：轻点左键，单指滑动=滚轮，双击拖=拖拽，长按=右键",
                 Toast.LENGTH_SHORT
             ).show()
-            pokeToolbar()
+            setMenuOpen(false)
         }
-        bar.addView(modeBtn)
+        btnRow.addView(modeBtn)
 
         if (deskView.canCapturePointer()) {
             val cap = barBtn("锁鼠") {
                 val want = !deskView.pointerCaptured
                 if (want) {
-                    // 进入指针捕获前先收起软键盘/面板，确保 DeskView 拿到焦点
                     hideSoftKeyboard()
                     keysPanel.visibility = View.GONE
                 }
                 deskView.setPointerCaptureEnabled(want)
-                pokeToolbar()
+                setMenuOpen(false)
             }
             captureBtn = cap
-            bar.addView(cap)
+            btnRow.addView(cap)
         }
 
-        bar.addView(barBtn("键盘") { toggleKeyboard(); pokeToolbar() })
-        bar.addView(barBtn("按键") {
+        btnRow.addView(barBtn("键盘") { setMenuOpen(false); toggleKeyboard() })
+        btnRow.addView(barBtn("按键") {
+            setMenuOpen(false)
             keysPanel.visibility = if (keysPanel.visibility == View.VISIBLE) View.GONE else View.VISIBLE
             if (keysPanel.visibility == View.VISIBLE) keysPanel.bringToFront()
-            pokeToolbar()
         })
-        bar.addView(barBtn("归位") { deskView.requestRender(); deskView.zoomReset(); pokeToolbar() })
-        bar.addView(barBtn("断开") { disconnect() })
-        root.addView(bar, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
-        toolbar = bar
+        btnRow.addView(barBtn("归位") { deskView.requestRender(); deskView.zoomReset(); setMenuOpen(false) })
+        btnRow.addView(barBtn("断开", 0xFFFF8A8A.toInt()) { disconnect() })
+        menu.addView(btnRow)
 
-        // ---- 右上角实时延迟与网络质量 HUD（点击穿透，自适应尺寸，避让工具栏） ----
-        val hudMargin = dp(8)
+        root.addView(menu, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.CENTER_HORIZONTAL).apply {
+            setMargins(dp(12), dp(10), dp(12), 0)
+        })
+        floatMenu = menu
+
+        // ---- 可拖动悬浮球（默认停靠左侧中上，完全避开右上角最小化/最大化/关闭键） ----
+        val ballSize = dp(38)
+        val ballBg = android.graphics.drawable.GradientDrawable().apply {
+            shape = android.graphics.drawable.GradientDrawable.OVAL
+            setColor(0xCC141B29.toInt())
+            setStroke(dp(1).coerceAtLeast(1), 0xCC5B8CFF.toInt())
+        }
+        floatBall = TextView(this).apply {
+            text = "☰"
+            textSize = 15f
+            setTextColor(0xFFE9EDF5.toInt())
+            gravity = Gravity.CENTER
+            background = ballBg
+            elevation = dp(9).toFloat()
+            x = dp(10).toFloat()
+            y = (resources.displayMetrics.heightPixels * 0.22f).coerceAtLeast(dp(24).toFloat())
+        }
+        setupFloatBallDrag(root, ballSize)
+        root.addView(floatBall, FrameLayout.LayoutParams(ballSize, ballSize))
+
+        // ---- 右上角实时延迟与网络质量 HUD（完全点击穿透，自适应尺寸） ----
+        val hudMargin = dp(6)
         netHud = NetHudView(this)
         root.addView(netHud, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
             Gravity.TOP or Gravity.END).apply {
             setMargins(0, hudMargin, hudMargin, 0)
         })
-        bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncHudOffset() }
 
         // ---- 鼠标模式悬浮键（屏幕右侧竖排，半透明；外接鼠标活跃或锁鼠时自动隐藏） ----
         mouseBar = LinearLayout(this).apply {
@@ -253,15 +310,26 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         mouseBar.addView(mouseKey("右键") {
             deskView.syncRemoteCursor()
             ds?.mouseDown(2); ds?.mouseUp(2)
-            pokeToolbar()
         }, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+            setMargins(0, 0, 0, pad / 2)
+        })
+        scrollBtn = mouseKey("滑滚") {
+            deskView.scrollMode = !deskView.scrollMode
+            updateScrollButton()
+            Toast.makeText(
+                this,
+                if (deskView.scrollMode) "滑滚已开启：单指上下滑动直接滚屏" else "滑滚已关闭：恢复移动光标",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+        mouseBar.addView(scrollBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
             setMargins(0, 0, 0, pad / 2)
         })
         wheelBtn = mouseKey("滚轮↑") {
             deskView.syncRemoteCursor()
-            repeat(3) { ds?.wheel(1) }          // 向上滚 3 格
-            pokeToolbar()
+            repeat(3) { ds?.wheel(1) }
         }
         mouseBar.addView(wheelBtn, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
@@ -269,8 +337,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         })
         mouseBar.addView(mouseKey("滚轮↓") {
             deskView.syncRemoteCursor()
-            repeat(3) { ds?.wheel(-1) }         // 向下滚 3 格
-            pokeToolbar()
+            repeat(3) { ds?.wheel(-1) }
         }, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT))
         root.addView(mouseBar, FrameLayout.LayoutParams(
@@ -312,8 +379,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         setContentView(root)
         deskView.requestFocus()
         applyImmersive()
-        syncHudOffset()
-        scheduleToolbarHide()
+        scheduleBallDim()
         mainHandler.postDelayed(hudTick, 500)
 
         // 监听 USB-OTG / 蓝牙键鼠热插拔
@@ -402,6 +468,29 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
                 c.connect()
                 val vw = (resources.displayMetrics.heightPixels * 16 / 10)
                     .coerceAtLeast(800)
+                // 原生 JPEG 解码：Android BitmapFactory 走 libjpeg-turbo(NEON)，单矩形直接写进像素缓冲
+                val jpegDec = { jpg: ByteArray, len: Int, dst: IntArray, sw: Int,
+                                x: Int, y: Int, rw: Int, rh: Int ->
+                    val bmp = android.graphics.BitmapFactory.decodeByteArray(jpg, 0, len)
+                    if (bmp == null) {
+                        false
+                    } else {
+                        try {
+                            if (bmp.width != rw || bmp.height != rh) {
+                                false
+                            } else {
+                                if (tmpJpegPixels.size < rw * rh) tmpJpegPixels = IntArray(rw * rh)
+                                bmp.getPixels(tmpJpegPixels, 0, rw, 0, 0, rw, rh)
+                                for (row in 0 until rh) {
+                                    System.arraycopy(tmpJpegPixels, row * rw, dst, (y + row) * sw + x, rw)
+                                }
+                                true
+                            }
+                        } finally {
+                            bmp.recycle()
+                        }
+                    }
+                }
                 val session = DesktopSession(c, connQuality, false, object : DesktopSession.Listener {
                     override fun onFrame(s: DesktopSession) {
                         if (firstFrameAt == 0L) {
@@ -471,7 +560,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
                     override fun onError(s: DesktopSession, err: String) {
                         runOnUiThread { onDisconnected(err) }
                     }
-                }, viewW = vw)
+                }, viewW = vw, jpegDecoder = jpegDec)
                 client = c
                 ds = session
                 runOnUiThread {
@@ -816,46 +905,100 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
         }
     }
 
-    /** 用户有操作 → 工具栏显示并续命 3 秒。 */
-    private fun pokeToolbar() {
-        toolbar.visibility = View.VISIBLE
-        syncHudOffset()
-        scheduleToolbarHide()
-    }
-
-    private fun scheduleToolbarHide() {
-        toolbarHideRun?.let { toolbar.removeCallbacks(it) }
-        val r = Runnable {
-            if (keysPanel.visibility != View.VISIBLE) {
-                toolbar.visibility = View.GONE
-                syncHudOffset()
+    /** 悬浮球拖拽与轻点展开/收起菜单（拖动后自动吸附到左/右边缘，永不干扰顶边按钮）。 */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupFloatBallDrag(root: FrameLayout, ballSize: Int) {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+        var moved = false
+        val slop = dp(8).toFloat()
+        val edgeMargin = dp(8).toFloat()
+        floatBall.setOnTouchListener { v, ev ->
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = ev.rawX; downRawY = ev.rawY
+                    startX = v.x; startY = v.y
+                    moved = false
+                    v.alpha = 1f
+                    ballDimRun?.let { floatBall.removeCallbacks(it) }
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = ev.rawX - downRawX
+                    val dy = ev.rawY - downRawY
+                    if (!moved && dx * dx + dy * dy > slop * slop) moved = true
+                    if (moved) {
+                        val maxX = (root.width - ballSize - edgeMargin).coerceAtLeast(edgeMargin)
+                        val maxY = (root.height - ballSize - edgeMargin).coerceAtLeast(edgeMargin)
+                        v.x = (startX + dx).coerceIn(edgeMargin, maxX)
+                        v.y = (startY + dy).coerceIn(edgeMargin, maxY)
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moved) {
+                        val rw = root.width.coerceAtLeast(ballSize)
+                        val snapX = if (v.x + ballSize / 2f < rw / 2f) edgeMargin
+                                    else (rw - ballSize - edgeMargin).coerceAtLeast(edgeMargin)
+                        v.animate().x(snapX).setDuration(140).start()
+                        scheduleBallDim()
+                    } else if (ev.actionMasked == MotionEvent.ACTION_UP) {
+                        setMenuOpen(!menuOpen)
+                    }
+                    true
+                }
+                else -> false
             }
         }
-        toolbarHideRun = r
-        toolbar.postDelayed(r, 3000)
     }
 
-    /** 工具栏展开时 HUD 顺势下移避开"断开"键；工具栏收起后回到右上角。 */
-    private fun syncHudOffset() {
-        if (!::netHud.isInitialized || !::toolbar.isInitialized) return
-        val ty = if (toolbar.visibility == View.VISIBLE && toolbar.height > 0) {
-            toolbar.height.toFloat()
-        } else 0f
-        netHud.translationY = ty
+    private fun setMenuOpen(open: Boolean) {
+        menuOpen = open
+        floatMenu.visibility = if (open) View.VISIBLE else View.GONE
+        floatBall.text = if (open) "✕" else "☰"
+        if (open) {
+            floatMenu.bringToFront()
+            floatBall.bringToFront()
+            floatBall.alpha = 1f
+            ballDimRun?.let { floatBall.removeCallbacks(it) }
+        } else {
+            scheduleBallDim()
+        }
     }
 
-    /** 手指从屏幕顶部下滑 / 点顶部边缘 → 唤出工具栏（外接鼠标点击浏览器标签栏不误触，改由顶边悬停唤出）。 */
+    private fun scheduleBallDim() {
+        ballDimRun?.let { floatBall.removeCallbacks(it) }
+        val r = Runnable { if (!menuOpen) floatBall.animate().alpha(0.5f).setDuration(250).start() }
+        ballDimRun = r
+        floatBall.postDelayed(r, 3000)
+    }
+
+    private fun updateScrollButton() {
+        val b = scrollBtn ?: return
+        val on = deskView.scrollMode
+        b.text = if (on) "滑滚:开" else "滑滚"
+        b.setBackgroundColor(if (on) 0xFF4E7CFF.toInt() else 0x991B2233.toInt())
+    }
+
+    /** 菜单展开时点击外部区域自动收起；彻底去掉顶边 48dp 拦截，避免与 Windows 右上角最小化/关闭键冲突。 */
     override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-        val isMouse = ev.isFromSource(InputDevice.SOURCE_MOUSE) ||
-            (ev.pointerCount > 0 && ev.getToolType(0) == MotionEvent.TOOL_TYPE_MOUSE)
-        if (!isMouse) {
-            if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.y < 48 * resources.displayMetrics.density) {
-                pokeToolbar()
-            } else if (ev.actionMasked == MotionEvent.ACTION_MOVE && ev.y < 24 * resources.displayMetrics.density) {
-                pokeToolbar()
+        if (menuOpen && ev.actionMasked == MotionEvent.ACTION_DOWN) {
+            val rx = ev.rawX.toInt()
+            val ry = ev.rawY.toInt()
+            if (!isPointInsideView(floatMenu, rx, ry) && !isPointInsideView(floatBall, rx, ry)) {
+                setMenuOpen(false)
             }
         }
         return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isPointInsideView(v: View, rawX: Int, rawY: Int): Boolean {
+        if (v.visibility != View.VISIBLE) return false
+        val loc = IntArray(2)
+        v.getLocationOnScreen(loc)
+        return rawX >= loc[0] && rawX <= loc[0] + v.width && rawY >= loc[1] && rawY <= loc[1] + v.height
     }
 
     // ============================ 鼠标模式悬浮键 ============================
@@ -872,7 +1015,6 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink 
             ds?.mouseDown(1)
             ds?.mouseUp(1)
         }
-        pokeToolbar()
     }
 
     fun onLeftKeyLong() {

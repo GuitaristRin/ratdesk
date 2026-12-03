@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.18"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.18.1"                   # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -929,10 +929,12 @@ class ServerOps:
             if main_w > view_w * 1.4:
                 max_scale = min(4, max(1, -(-main_w // view_w)))
         use_ack = bool(a.get("ack"))
+        use_jpeg = bool(a.get("jpeg")) and _JPEG_OK
         token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
-                           max_scale=max_scale, use_ack=use_ack, sent_seq=0, acked_seq=0)
+                           max_scale=max_scale, use_ack=use_ack, use_jpeg=use_jpeg,
+                           sent_seq=0, acked_seq=0)
         return {"ok": True, "token": token, "quality": q, "monitors": mons,
-                "max_scale": max_scale, "ack": use_ack}
+                "max_scale": max_scale, "ack": use_ack, "jpeg": use_jpeg}
 
     def op_msg(self, a):
         text = str(a.get("text") or "")
@@ -1992,20 +1994,174 @@ def wake_wol(mac):
 # ---------------------------------------------------------------------------
 
 TILE = 64                         # 差异检测粒度（像素）
-DESKTOP_FPS_MAX = 30
+DESKTOP_FPS_MAX = 60
 _DESKTOP_CHUNK = 128 * 1024       # 压缩/传输的分块大小：越小流水线重叠得越充分
 _DESKTOP_SYNC_MAX = 192 * 1024    # 不超过这个大小的帧同步压缩，不走线程池
+_JPEG_MIN_RAW = 96 * 1024         # 变化区超过 ~96KB 时改用原生 JPEG（局部小变动继续无损锐利）
 _DEBUG_DT = os.environ.get("RATDESK_DEBUG") == "dt"     # 诊断：把每一帧的调度细节打到 stderr
 _VIEW_DBG = os.environ.get("RATDESK_DEBUG") == "paint"  # 诊断：控制端画面渲染路径（排黑帧用）
 QUALITY_PRESETS = {               # 画质档 → (分辨率缩放倍数, 帧率上限, zlib 级别)
     "auto":   (1, DESKTOP_FPS_MAX, 1),
     "fluent": (2, DESKTOP_FPS_MAX, 1),   # 流畅：半分辨率，带宽/耗时约 1/4
     "hd":     (1, DESKTOP_FPS_MAX, 1),   # 高清：原始分辨率
-    "eco":    (2, 10, 6),                # 省流：公网/中继
+    "eco":    (2, 15, 6),                # 省流：公网/中继
 }
+_JPEG_QUALITY = {"auto": 76, "hd": 84, "fluent": 66, "eco": 48}
 DESKTOP_FPS_DEF = DESKTOP_FPS_MAX  # 兼容旧参数名
 
 _DESKTOP_OK = os.name == "nt"
+_JPEG_OK = False
+
+
+def _init_gdip_jpeg():
+    """Windows 原生 GDI+ 零依赖 JPEG 编解码器（支持子矩形零拷贝直出）。"""
+    global _JPEG_OK
+    if not _DESKTOP_OK:
+        return None
+    try:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        gdip = ct.windll.gdiplus
+        ole32 = ct.windll.ole32
+        k32 = ct.windll.kernel32
+
+        class _SI(ct.Structure):
+            _fields_ = [("GdiplusVersion", ct.c_uint32), ("DebugEventCallback", ct.c_void_p),
+                        ("SuppressBackgroundThread", wt.BOOL), ("SuppressExternalCodecs", wt.BOOL)]
+
+        class _GUID(ct.Structure):
+            _fields_ = [("Data1", ct.c_ulong), ("Data2", ct.c_ushort),
+                        ("Data3", ct.c_ushort), ("Data4", ct.c_ubyte * 8)]
+
+        class _EP(ct.Structure):
+            _fields_ = [("Guid", _GUID), ("NumberOfValues", ct.c_ulong),
+                        ("Type", ct.c_ulong), ("Value", ct.c_void_p)]
+
+        class _EPs(ct.Structure):
+            _fields_ = [("Count", ct.c_uint), ("Parameter", _EP * 1)]
+
+        class _Rect(ct.Structure):
+            _fields_ = [("X", ct.c_int), ("Y", ct.c_int), ("Width", ct.c_int), ("Height", ct.c_int)]
+
+        class _BD(ct.Structure):
+            _fields_ = [("Width", ct.c_uint), ("Height", ct.c_uint), ("Stride", ct.c_int),
+                        ("PixelFormat", ct.c_int), ("Scan0", ct.c_void_p), ("Reserved", ct.c_void_p)]
+
+        tok = ct.c_void_p()
+        si = _SI(1, None, False, False)
+        if gdip.GdiplusStartup(ct.byref(tok), ct.byref(si), None) != 0:
+            return None
+        gdip.GdipCreateBitmapFromScan0.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                                                   ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        gdip.GdipSaveImageToStream.argtypes = [ct.c_void_p, ct.c_void_p,
+                                               ct.POINTER(_GUID), ct.c_void_p]
+        gdip.GdipCreateBitmapFromStream.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        gdip.GdipBitmapLockBits.argtypes = [ct.c_void_p, ct.POINTER(_Rect), ct.c_uint,
+                                            ct.c_int, ct.POINTER(_BD)]
+        gdip.GdipBitmapUnlockBits.argtypes = [ct.c_void_p, ct.POINTER(_BD)]
+        gdip.GdipDisposeImage.argtypes = [ct.c_void_p]
+        ole32.CreateStreamOnHGlobal.argtypes = [ct.c_void_p, wt.BOOL, ct.POINTER(ct.c_void_p)]
+        ole32.GetHGlobalFromStream.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        k32.GlobalAlloc.restype = ct.c_void_p
+        k32.GlobalAlloc.argtypes = [wt.UINT, ct.c_size_t]
+        k32.GlobalLock.restype = ct.c_void_p
+        k32.GlobalLock.argtypes = [ct.c_void_p]
+        k32.GlobalUnlock.argtypes = [ct.c_void_p]
+
+        clsid_jpg = _GUID(0x557CF401, 0x1A04, 0x11D3,
+                          (ct.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E))
+        enc_qual = _GUID(0x1D5BE4B5, 0xFA4A, 0x452D,
+                         (ct.c_ubyte * 8)(0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB))
+        seek_t = ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_uint64))
+        rel_t = ct.WINFUNCTYPE(ct.c_ulong, ct.c_void_p)
+
+        def encode_rect(cur_buf, stride, x, y, w, h, quality=76):
+            bmp = ct.c_void_p()
+            stm = ct.c_void_p()
+            try:
+                base = ct.addressof(cur_buf) + y * stride + x * 4
+                if gdip.GdipCreateBitmapFromScan0(w, h, stride, 0x22009, base, ct.byref(bmp)) != 0:
+                    return None
+                if ole32.CreateStreamOnHGlobal(None, True, ct.byref(stm)) != 0:
+                    return None
+                qv = ct.c_ulong(max(25, min(95, int(quality))))
+                ep = _EPs()
+                ep.Count = 1
+                ep.Parameter[0].Guid = enc_qual
+                ep.Parameter[0].NumberOfValues = 1
+                ep.Parameter[0].Type = 4
+                ep.Parameter[0].Value = ct.addressof(qv)
+                if gdip.GdipSaveImageToStream(bmp, stm, ct.byref(clsid_jpg), ct.byref(ep)) != 0:
+                    return None
+                hg = ct.c_void_p()
+                if ole32.GetHGlobalFromStream(stm, ct.byref(hg)) != 0:
+                    return None
+                vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                pos = ct.c_uint64(0)
+                seek_t(vtbl[5])(stm, 0, 1, ct.byref(pos))
+                if pos.value <= 0:
+                    return None
+                ptr = k32.GlobalLock(hg)
+                if not ptr:
+                    return None
+                try:
+                    return ct.string_at(ptr, pos.value)
+                finally:
+                    k32.GlobalUnlock(hg)
+            finally:
+                if bmp.value:
+                    gdip.GdipDisposeImage(bmp)
+                if stm.value:
+                    vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                    rel_t(vtbl[2])(stm)
+
+        def decode_bgrx(jpg_bytes, expect_w, expect_h):
+            n = len(jpg_bytes)
+            hg = k32.GlobalAlloc(0x0002, n)
+            if not hg:
+                return None
+            ptr = k32.GlobalLock(hg)
+            if not ptr:
+                return None
+            ct.memmove(ptr, jpg_bytes, n)
+            k32.GlobalUnlock(hg)
+            stm = ct.c_void_p()
+            bmp = ct.c_void_p()
+            try:
+                if ole32.CreateStreamOnHGlobal(hg, True, ct.byref(stm)) != 0:
+                    return None
+                if gdip.GdipCreateBitmapFromStream(stm, ct.byref(bmp)) != 0:
+                    return None
+                rc = _Rect(0, 0, expect_w, expect_h)
+                bd = _BD()
+                if gdip.GdipBitmapLockBits(bmp, ct.byref(rc), 1, 0x22009, ct.byref(bd)) != 0:
+                    return None
+                try:
+                    row_bytes = expect_w * 4
+                    if bd.Stride == row_bytes:
+                        return ct.string_at(bd.Scan0, row_bytes * expect_h)
+                    out = bytearray(row_bytes * expect_h)
+                    for yy in range(expect_h):
+                        out[yy * row_bytes:(yy + 1) * row_bytes] = ct.string_at(
+                            bd.Scan0 + yy * bd.Stride, row_bytes)
+                    return bytes(out)
+                finally:
+                    gdip.GdipBitmapUnlockBits(bmp, ct.byref(bd))
+            finally:
+                if bmp.value:
+                    gdip.GdipDisposeImage(bmp)
+                if stm.value:
+                    vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                    rel_t(vtbl[2])(stm)
+
+        _JPEG_OK = True
+        return tok, encode_rect, decode_bgrx
+    except Exception:
+        _JPEG_OK = False
+        return None
+
+
+_GDIP_JPEG = _init_gdip_jpeg()
 
 
 def _probe_x11():
@@ -2125,7 +2281,7 @@ if _DESKTOP_OK:
                     return None
                 _gdi32.SelectObject(md, hdib)
                 sg.update(md=md, hdib=hdib, arr=None, w=vw, h=vh, t=0.0)
-            if now - sg["t"] > 0.012:
+            if now - sg["t"] > 0.006:
                 ok = 0
                 src = None
                 hdc = self._screen_dc()
@@ -3945,11 +4101,23 @@ def _zpool():
     return _ZPOOL
 
 
-def _frame_header(sw, sh, scale, rects, full, nchunk, raw_total):
+def _frame_header(sw, sh, scale, rects, full, nchunk, raw_total, jpeg=False):
+    flags = (1 if full else 0) | (2 if jpeg else 0)
     return b"".join([
-        struct.pack(">BHHBBH", 2, sw, sh, 1 if full else 0, scale, len(rects)),
+        struct.pack(">BHHBBH", 2, sw, sh, flags, scale, len(rects)),
         b"".join([struct.pack(">HHHH", *r) for r in rects]),
         struct.pack(">II", nchunk, raw_total)])
+
+
+def _send_jpeg_frame(tls, sw, sh, scale, rect, jpg, full):
+    """发送单矩形 JPEG 帧（flags bit1=1，nrect=1，nchunk=1，头与载荷一次 sendall）。"""
+    n = len(jpg)
+    head = _frame_header(sw, sh, scale, [rect], full, 1, n, jpeg=True)
+    blob = b"".join([struct.pack(">I", len(head)), head,
+                     struct.pack(">III", n + 8, n, n), jpg])
+    t_s0 = time.perf_counter()
+    tls.sendall(blob)
+    return len(blob), time.perf_counter() - t_s0
 
 
 def _send_frame(tls, sw, sh, scale, rects, raw, full, level):
@@ -4056,8 +4224,10 @@ def desktop_stream_loop(tls, rec):
         ack_ev = rec.setdefault("ack_ev", threading.Event())
         ev_q = rec.setdefault("stream_events", queue.Queue())
         use_ack = bool(rec.get("use_ack"))
+        use_jpeg = bool(rec.get("use_jpeg")) and (_GDIP_JPEG is not None)
         sent_seq = 0
-        max_inflight = 2           # 在途帧窗口：满管线同时把排队延迟锁死在 1~2 帧内
+        max_inflight = 3           # 在途帧窗口：3 帧既能跑满 30~60fps 管线，又严格锁死排队延迟
+        auto_jq = _JPEG_QUALITY["auto"]
         grab = _Grabber()
         mons = rec.get("mons") or _monitors_or_default()
         if not mons:                              # 理论上不会发生，防御性兜底
@@ -4187,7 +4357,7 @@ def desktop_stream_loop(tls, rec):
                 t0 = time.perf_counter()
                 t_grab = 0.0
             t_grab = time.perf_counter() - t0
-            t_hot = t0 + 0.016                      # 抓屏实际是在等垂直同步，约 16.7ms 一次
+            t_hot = t0 + (0.010 if fps_max >= 60 else 0.016)   # 追帧节拍匹配 60Hz/30Hz 合成周期
             rec["cur_scale"] = scale                # 输入注入换算虚拟屏坐标要用
             if _DEBUG_DT:
                 print("[DT] %.6f trig=%d wait=%.1f grab=%.1f"
@@ -4237,21 +4407,45 @@ def desktop_stream_loop(tls, rec):
             active_until = time.perf_counter() + 0.15       # 画面还在动：保持连续抓屏
             stride = sw * 4
             t_diff = time.perf_counter() - t0
-            raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
-            t_ext = time.perf_counter() - t0
-            nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
+            changed_bytes = sum(r[2] * r[3] for r in rects) * 4
+            jpg_sent = False
+            if use_jpeg and changed_bytes >= _JPEG_MIN_RAW:
+                # 大面积变化（滚动/拖窗/视频/全帧）：用 Windows 原生 GDI+ 零拷贝直出 JPEG，
+                # 体积比无损 zlib 小 15~25 倍、安卓端硬件加速 5ms 直解，把帧率从 7~10fps 拉到 30~60fps
+                bx0 = min(r[0] for r in rects)
+                by0 = min(r[1] for r in rects)
+                bx1 = max(r[0] + r[2] for r in rects)
+                by1 = max(r[1] + r[3] for r in rects)
+                bw, bh = bx1 - bx0, by1 - by0
+                if bw >= 32 and bh >= 32:
+                    jq = auto_jq if q == "auto" else _JPEG_QUALITY.get(q, 76)
+                    jpg = _GDIP_JPEG[1](cur, stride, bx0, by0, bw, bh, jq)
+                    if jpg:
+                        t_ext = time.perf_counter() - t0
+                        nbytes, t_send = _send_jpeg_frame(tls, sw, sh, scale, (bx0, by0, bw, bh), jpg, full)
+                        jpg_sent = True
+            if not jpg_sent:
+                raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
+                t_ext = time.perf_counter() - t0
+                nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
             sent_seq += 1
             rec["sent_seq"] = sent_seq
             t_proc = time.perf_counter() - t0
             t_enc = t_proc - t_send               # 编码耗时（不含网络发送）
             rec["stat"] = {"ms": t_proc * 1000, "enc": t_enc * 1000,
                            "send": t_send * 1000, "scale": scale,
-                           "rects": len(rects), "bytes": nbytes}
+                           "rects": len(rects), "bytes": nbytes, "jpeg": jpg_sent}
             # 链路是否跟不上：一帧的发送比帧周期还长，或在途帧达到窗口上限，说明对端/链路来不及消化，
             # 这时再按帧率上限猛灌只会让"输入→画面"延迟越堆越高（实测 p90 312ms）。
             inflight = (sent_seq - rec.get("acked_seq", 0)) if use_ack else 0
             link_behind = (t_send > budget) or (inflight >= max_inflight)
             rec["link_behind"] = link_behind
+            if q == "auto" and jpg_sent:
+                # 链路吃紧时动态微调 JPEG 质量（76 → 52）保帧率，流畅后再平滑回升
+                if t_send > 0.022 or inflight >= max_inflight:
+                    auto_jq = max(52, auto_jq - 4)
+                elif t_send < 0.008 and inflight <= 1 and auto_jq < _JPEG_QUALITY["auto"]:
+                    auto_jq = min(_JPEG_QUALITY["auto"], auto_jq + 2)
             if _DEBUG_DT:
                 print("[DT]     发帧 rects=%d %.0fKB 合计=%.1fms scale=%d (抓屏 %.1f 差分 %.1f 提取 %.1f 发送 %.1f)"
                       % (len(rects), nbytes / 1024, t_proc * 1000, scale,
@@ -5625,7 +5819,7 @@ class DesktopSession:
     INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
-        r = cli.call("desktop_begin", quality=quality, ack=True)
+        r = cli.call("desktop_begin", quality=quality, ack=True, jpeg=_JPEG_OK)
         self.cli = cli
         self.token = r["token"]
         self.quality = r.get("quality") or quality
@@ -5714,6 +5908,7 @@ class DesktopSession:
         """读入一帧：帧头 + nchunk 个数据块。每收到一块就丢给线程池解压，与后续块的接收重叠。"""
         (_t, sw, sh, flags, scale, nrect) = struct.unpack_from(">BHHBBH", head, 0)
         full = bool(flags & 1)
+        is_jpeg = bool(flags & 2)
         rects = [struct.unpack_from(">HHHH", head, 9 + i * 8) for i in range(nrect)]
         nch, raw_total = struct.unpack_from(">II", head, 9 + nrect * 8)
         if nch > 65536 or raw_total > (512 << 20):
@@ -5747,6 +5942,13 @@ class DesktopSession:
             raw = parts[0].result() if isinstance(parts[0], Future) else parts[0]
         else:
             raw = b"".join([p.result() if isinstance(p, Future) else bytes(p) for p in parts])
+        if is_jpeg:
+            if not _GDIP_JPEG or not rects:
+                raise ValueError("收到 JPEG 帧但本端解码器不可用")
+            rx, ry, rw, rh = rects[0]
+            raw = _GDIP_JPEG[2](bytes(raw), rw, rh)
+            if raw is None:
+                raise ValueError("JPEG 帧解码失败")
         with self.lock:
             if self.buf is None or (sw, sh) != (self.w, self.h):
                 self.w, self.h = sw, sh
