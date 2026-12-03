@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.16"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.18"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -401,9 +401,26 @@ def fp_display(fp):
 # 线路协议：4字节大端长度 + JSON(UTF-8)；数据通道为定长原始流
 # ---------------------------------------------------------------------------
 
+def _pack_msg(obj):
+    data = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return struct.pack(">I", len(data)) + data
+
+
 def send_msg(sock, obj):
-    data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-    sock.sendall(struct.pack(">I", len(data)) + data)
+    sock.sendall(_pack_msg(obj))
+
+
+def _tune_desktop_sock(sock):
+    """桌面交互连接用 256KB 缓冲（而非文件传输的 4MB）：避免慢链路上内核积压几十帧造成高延迟。"""
+    try:
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+    except OSError:
+        pass
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 256 * 1024)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 256 * 1024)
+    except OSError:
+        pass
 
 
 def recv_exact(sock, n):
@@ -654,6 +671,11 @@ def _platform_caps():
     点了由服务端报错），向后兼容。
     """
     plat = "win" if os.name == "nt" else ("x11" if _X11_OK else "cli")
+    gp_ok = False
+    try:
+        gp_ok = gamepad_backend_info()[1]
+    except Exception:
+        pass
     return {
         "platform": plat,
         "desktop": _DESKTOP_OK or _X11_OK,
@@ -661,6 +683,7 @@ def _platform_caps():
         "exec": True,
         "clip": os.name == "nt" or _X11_OK,
         "msg": os.name == "nt" or _X11_OK,
+        "gamepad": gp_ok,
     }
 
 
@@ -905,10 +928,11 @@ class ServerOps:
             # 1920 屏对 1728 视口只差 11%，砍半分辨率省不了多少、画质却明显掉。
             if main_w > view_w * 1.4:
                 max_scale = min(4, max(1, -(-main_w // view_w)))
+        use_ack = bool(a.get("ack"))
         token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
-                           max_scale=max_scale)
+                           max_scale=max_scale, use_ack=use_ack, sent_seq=0, acked_seq=0)
         return {"ok": True, "token": token, "quality": q, "monitors": mons,
-                "max_scale": max_scale}
+                "max_scale": max_scale, "ack": use_ack}
 
     def op_msg(self, a):
         text = str(a.get("text") or "")
@@ -971,6 +995,10 @@ class ServerOps:
         d.update(_mem_info())
         return {"ok": True, **d}
 
+    def op_ping(self, a):
+        """轻量延迟探测：原样回传 ok，供控制端实时测 RTT。"""
+        return {"ok": True}
+
     def op_speed_begin(self, a):
         mb = min(int(a.get("mb") or 256), SPEED_CAP)
         token = TOKENS.new(mode="speed", size=mb * 1024 * 1024, direction=a.get("dir") or "down")
@@ -990,6 +1018,7 @@ def handle_data_conn(tls, peer, hdr):
             _log("数据连接被拒 <- %s：令牌无效或过期" % (peer[0],))
             return
         if rec["mode"] == "desktop":
+            _tune_desktop_sock(tls)
             # 远程桌面走两条连接：desktop_stream 下行帧流 / desktop_input 上行键鼠
             if hdr.get("mode") == "desktop_input":
                 desktop_input_loop(tls, rec)
@@ -3293,6 +3322,462 @@ else:
         raise RuntimeError("仅 Windows RDP 会话支持切换到物理控制台")
 
 
+# ---- 虚拟 Xbox 360 手柄后端（Windows: 纯 ctypes 直连 ViGEmBus；Linux: /dev/uinput） ----
+
+if os.name == "nt":
+    import ctypes as _vct
+    from ctypes import wintypes as _vwt
+
+    _vk32 = _vct.WinDLL("kernel32", use_last_error=True)
+    _vsa = _vct.WinDLL("setupapi", use_last_error=True)
+    _VVP = _vct.c_void_p
+    _V_INVALID_HANDLE = (1 << (_vct.sizeof(_VVP) * 8)) - 1
+
+    class _VG_GUID(_vct.Structure):
+        _fields_ = [("Data1", _vwt.DWORD), ("Data2", _vwt.WORD),
+                    ("Data3", _vwt.WORD), ("Data4", _vct.c_ubyte * 8)]
+
+    class _VG_SP_IF(_vct.Structure):
+        _fields_ = [("cbSize", _vwt.DWORD), ("InterfaceClassGuid", _VG_GUID),
+                    ("Flags", _vwt.DWORD), ("Reserved", _vct.c_size_t)]
+
+    class _VG_OVERLAPPED(_vct.Structure):
+        _fields_ = [("Internal", _vct.c_size_t), ("InternalHigh", _vct.c_size_t),
+                    ("Offset", _vwt.DWORD), ("OffsetHigh", _vwt.DWORD),
+                    ("hEvent", _VVP)]
+
+    class _VG_CHECK_VER(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("Version", _vwt.ULONG)]
+
+    class _VG_PLUGIN(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("TargetType", _vwt.ULONG), ("VendorId", _vwt.USHORT),
+                    ("ProductId", _vwt.USHORT)]
+
+    class _VG_SERIAL(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG)]
+
+    class _VG_XUSB_REPORT(_vct.Structure):
+        _fields_ = [("wButtons", _vwt.USHORT), ("bLeftTrigger", _vct.c_ubyte),
+                    ("bRightTrigger", _vct.c_ubyte), ("sThumbLX", _vct.c_short),
+                    ("sThumbLY", _vct.c_short), ("sThumbRX", _vct.c_short),
+                    ("sThumbRY", _vct.c_short)]
+
+    class _VG_XUSB_SUBMIT(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("Report", _VG_XUSB_REPORT)]
+
+    class _VG_XUSB_NOTIFY(_vct.Structure):
+        _fields_ = [("Size", _vwt.ULONG), ("SerialNo", _vwt.ULONG),
+                    ("LargeMotor", _vct.c_ubyte), ("SmallMotor", _vct.c_ubyte),
+                    ("LedNumber", _vct.c_ubyte)]
+
+    # {96E42B22-F5E9-42F8-B043-ED0F932F014F} — ViGEmBus 设备接口 GUID
+    _VG_BUS_GUID = _VG_GUID(
+        0x96E42B22, 0xF5E9, 0x42F8,
+        (_vct.c_ubyte * 8)(0xB0, 0x43, 0xED, 0x0F, 0x93, 0x2F, 0x01, 0x4F))
+
+    def _vg_ioctl(fn, access):
+        # FILE_DEVICE_BUS_EXTENDER (0x2A), METHOD_BUFFERED (0)
+        return (0x0000002A << 16) | (access << 14) | (fn << 2)
+
+    _VG_IOCTL_PLUGIN = _vg_ioctl(0x801 + 0x000, 0x0002)
+    _VG_IOCTL_UNPLUG = _vg_ioctl(0x801 + 0x001, 0x0002)
+    _VG_IOCTL_CHECK_VER = _vg_ioctl(0x801 + 0x002, 0x0002)
+    _VG_IOCTL_WAIT_READY = _vg_ioctl(0x801 + 0x003, 0x0002)
+    _VG_IOCTL_XUSB_NOTIFY = _vg_ioctl(0x801 + 0x200, 0x0003)
+    _VG_IOCTL_XUSB_SUBMIT = _vg_ioctl(0x801 + 0x201, 0x0002)
+
+    _vsa.SetupDiGetClassDevsW.restype = _VVP
+    _vsa.SetupDiGetClassDevsW.argtypes = [_vct.POINTER(_VG_GUID), _vwt.LPCWSTR, _VVP, _vwt.DWORD]
+    _vsa.SetupDiEnumDeviceInterfaces.restype = _vwt.BOOL
+    _vsa.SetupDiEnumDeviceInterfaces.argtypes = [_VVP, _VVP, _vct.POINTER(_VG_GUID), _vwt.DWORD, _VVP]
+    _vsa.SetupDiGetDeviceInterfaceDetailW.restype = _vwt.BOOL
+    _vsa.SetupDiGetDeviceInterfaceDetailW.argtypes = [_VVP, _VVP, _VVP, _vwt.DWORD, _vct.POINTER(_vwt.DWORD), _VVP]
+    _vsa.SetupDiDestroyDeviceInfoList.argtypes = [_VVP]
+
+    _vk32.CreateFileW.restype = _VVP
+    _vk32.CreateFileW.argtypes = [_vwt.LPCWSTR, _vwt.DWORD, _vwt.DWORD, _VVP, _vwt.DWORD, _vwt.DWORD, _VVP]
+    _vk32.DeviceIoControl.restype = _vwt.BOOL
+    _vk32.DeviceIoControl.argtypes = [_VVP, _vwt.DWORD, _VVP, _vwt.DWORD, _VVP, _vwt.DWORD,
+                                      _vct.POINTER(_vwt.DWORD), _vct.POINTER(_VG_OVERLAPPED)]
+    _vk32.GetOverlappedResult.restype = _vwt.BOOL
+    _vk32.GetOverlappedResult.argtypes = [_VVP, _vct.POINTER(_VG_OVERLAPPED), _vct.POINTER(_vwt.DWORD), _vwt.BOOL]
+    _vk32.CreateEventW.restype = _VVP
+    _vk32.CreateEventW.argtypes = [_VVP, _vwt.BOOL, _vwt.BOOL, _vwt.LPCWSTR]
+    _vk32.SetEvent.argtypes = [_VVP]
+    _vk32.ResetEvent.argtypes = [_VVP]
+    _vk32.WaitForSingleObject.restype = _vwt.DWORD
+    _vk32.WaitForSingleObject.argtypes = [_VVP, _vwt.DWORD]
+    _vk32.WaitForMultipleObjects.restype = _vwt.DWORD
+    _vk32.WaitForMultipleObjects.argtypes = [_vwt.DWORD, _vct.POINTER(_VVP), _vwt.BOOL, _vwt.DWORD]
+    _vk32.CancelIoEx.restype = _vwt.BOOL
+    _vk32.CancelIoEx.argtypes = [_VVP, _vct.POINTER(_VG_OVERLAPPED)]
+    _vk32.CloseHandle.argtypes = [_VVP]
+
+    def _vigem_find_paths():
+        """枚举本机所有已启用的 ViGEmBus 设备路径。"""
+        paths = []
+        dev_info = _vsa.SetupDiGetClassDevsW(_vct.byref(_VG_BUS_GUID), None, None, 0x02 | 0x10)
+        if not dev_info or dev_info == _V_INVALID_HANDLE:
+            return paths
+        try:
+            idx = 0
+            if_data = _VG_SP_IF()
+            if_data.cbSize = _vct.sizeof(_VG_SP_IF)
+            cb_detail = 8 if _vct.sizeof(_VVP) == 8 else 6
+            while _vsa.SetupDiEnumDeviceInterfaces(dev_info, None, _vct.byref(_VG_BUS_GUID),
+                                                   idx, _vct.byref(if_data)):
+                idx += 1
+                req = _vwt.DWORD(0)
+                _vsa.SetupDiGetDeviceInterfaceDetailW(dev_info, _vct.byref(if_data), None, 0,
+                                                      _vct.byref(req), None)
+                if req.value <= 4:
+                    continue
+                buf = _vct.create_string_buffer(req.value)
+                struct.pack_into("<I", buf, 0, cb_detail)
+                if _vsa.SetupDiGetDeviceInterfaceDetailW(dev_info, _vct.byref(if_data), buf,
+                                                         req.value, None, None):
+                    paths.append(_vct.wstring_at(_vct.addressof(buf) + 4))
+        finally:
+            _vsa.SetupDiDestroyDeviceInfoList(dev_info)
+        return paths
+
+    def gamepad_backend_info():
+        if _vigem_find_paths():
+            return "vigem", True, "ViGEmBus 虚拟 Xbox 手柄驱动可用"
+        return "none", False, "未检测到 ViGEmBus 驱动，请在被控端安装 ViGEmBus"
+
+    class _GamepadSession:
+        """单会话虚拟 Xbox 360 手柄管理器（最多 4 路，基于 ViGEmBus 原生 IOCTL）。"""
+
+        def __init__(self, on_rumble=None):
+            self._lock = threading.Lock()
+            self._hbus = None
+            self._ev = None
+            self._slots = {}            # slot(0..3) -> {"serial": int, "stop": HANDLE, "thr": Thread}
+            self._on_rumble = on_rumble
+            self._failed_msg = None
+
+        def _ioctl(self, code, in_buf, out_buf=None, timeout_ms=5000):
+            if not self._hbus or not self._ev:
+                return False, 6
+            _vk32.ResetEvent(self._ev)
+            ov = _VG_OVERLAPPED()
+            ov.hEvent = self._ev
+            xfer = _vwt.DWORD(0)
+            out_p = _vct.byref(out_buf) if out_buf is not None else None
+            out_sz = _vct.sizeof(out_buf) if out_buf is not None else 0
+            ok = _vk32.DeviceIoControl(self._hbus, code, _vct.byref(in_buf), _vct.sizeof(in_buf),
+                                       out_p, out_sz, _vct.byref(xfer), _vct.byref(ov))
+            if not ok:
+                err = _vct.get_last_error()
+                if err != 997:                      # ERROR_IO_PENDING
+                    return False, err
+            wr = _vk32.WaitForSingleObject(self._ev, timeout_ms)
+            if wr != 0:
+                _vk32.CancelIoEx(self._hbus, _vct.byref(ov))
+                return False, 1460                  # ERROR_TIMEOUT
+            if not _vk32.GetOverlappedResult(self._hbus, _vct.byref(ov), _vct.byref(xfer), False):
+                return False, _vct.get_last_error()
+            return True, 0
+
+        def _ensure_bus(self):
+            if self._hbus:
+                return True, ""
+            paths = _vigem_find_paths()
+            if not paths:
+                return False, "未检测到 ViGEmBus 驱动，请在被控端安装 ViGEmBus"
+            ev = _vk32.CreateEventW(None, True, False, None)
+            if not ev:
+                return False, "CreateEvent 失败"
+            flags = 0x80 | 0x20000000 | 0x80000000 | 0x40000000   # NORMAL|NO_BUFFERING|WRITE_THROUGH|OVERLAPPED
+            for p in paths:
+                h = _vk32.CreateFileW(p, 0x80000000 | 0x40000000, 1 | 2, None, 3, flags, None)
+                if not h or h == _V_INVALID_HANDLE:
+                    continue
+                self._hbus, self._ev = h, ev
+                ver = _VG_CHECK_VER(_vct.sizeof(_VG_CHECK_VER), 0x0001)
+                ok, _err = self._ioctl(_VG_IOCTL_CHECK_VER, ver, timeout_ms=2000)
+                if ok:
+                    return True, ""
+                _vk32.CloseHandle(h)
+                self._hbus = None
+            _vk32.CloseHandle(ev)
+            self._ev = None
+            return False, "无法打开或校验 ViGEmBus 设备（驱动版本不匹配或无权限）"
+
+        def _rumble_loop(self, slot, serial, stop_ev):
+            io_ev = _vk32.CreateEventW(None, True, False, None)
+            if not io_ev:
+                return
+            waits = (_VVP * 2)(stop_ev, io_ev)
+            last = (0, 0)
+            try:
+                while True:
+                    hbus = self._hbus
+                    if not hbus:
+                        break
+                    _vk32.ResetEvent(io_ev)
+                    ov = _VG_OVERLAPPED()
+                    ov.hEvent = io_ev
+                    req = _VG_XUSB_NOTIFY(_vct.sizeof(_VG_XUSB_NOTIFY), serial, 0, 0, 0)
+                    xfer = _vwt.DWORD(0)
+                    ok = _vk32.DeviceIoControl(
+                        hbus, _VG_IOCTL_XUSB_NOTIFY, _vct.byref(req), req.Size,
+                        _vct.byref(req), req.Size, _vct.byref(xfer), _vct.byref(ov))
+                    if not ok and _vct.get_last_error() != 997:
+                        break
+                    wr = _vk32.WaitForMultipleObjects(2, waits, False, 0xFFFFFFFF)
+                    if wr == 0:
+                        _vk32.CancelIoEx(hbus, _vct.byref(ov))
+                        break
+                    if wr != 1:
+                        break
+                    if not _vk32.GetOverlappedResult(hbus, _vct.byref(ov), _vct.byref(xfer), False):
+                        break
+                    pair = (int(req.LargeMotor), int(req.SmallMotor))
+                    if pair != last and self._on_rumble:
+                        last = pair
+                        try:
+                            self._on_rumble(slot, pair[0], pair[1])
+                        except Exception:
+                            pass
+            finally:
+                _vk32.CloseHandle(io_ev)
+
+        def add(self, slot, name=""):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                if slot in self._slots:
+                    return True, "vigem", "虚拟 Xbox 手柄 #%d 已就绪" % (slot + 1)
+                ok, err_msg = self._ensure_bus()
+                if not ok:
+                    self._failed_msg = err_msg
+                    return False, "none", err_msg
+                serial = 0
+                for cand in range(1, 17):
+                    pl = _VG_PLUGIN(_vct.sizeof(_VG_PLUGIN), cand, 0, 0x045E, 0x028E)
+                    pok, _ = self._ioctl(_VG_IOCTL_PLUGIN, pl, timeout_ms=3000)
+                    if pok:
+                        wr = _VG_SERIAL(_vct.sizeof(_VG_SERIAL), cand)
+                        wok, werr = self._ioctl(_VG_IOCTL_WAIT_READY, wr, timeout_ms=5000)
+                        if wok or werr == 87:        # 87 = ERROR_INVALID_PARAMETER (pre-1.17)
+                            serial = cand
+                            break
+                        self._ioctl(_VG_IOCTL_UNPLUG, wr, timeout_ms=2000)
+                if not serial:
+                    return False, "vigem", "ViGEmBus 无空闲虚拟手柄槽位"
+                stop_ev = _vk32.CreateEventW(None, True, False, None)
+                thr = None
+                if stop_ev and self._on_rumble:
+                    thr = threading.Thread(
+                        target=self._rumble_loop, args=(slot, serial, stop_ev),
+                        daemon=True, name="ratdesk-xusb-rumble-%d" % slot)
+                    thr.start()
+                self._slots[slot] = {"serial": serial, "stop": stop_ev, "thr": thr}
+                self._failed_msg = None
+                _log("虚拟 Xbox 360 手柄已接入: slot=%d serial=%d (%s)" % (slot, serial, name or "Xbox"))
+                return True, "vigem", "虚拟 Xbox 360 手柄 #%d 已接入" % (slot + 1)
+
+        def update(self, slot, buttons, lt, rt, lx, ly, rx, ry):
+            slot = max(0, min(3, int(slot)))
+            if slot not in self._slots:
+                if self._failed_msg:
+                    return False
+                ok, _be, _msg = self.add(slot)
+                if not ok:
+                    return False
+            with self._lock:
+                info = self._slots.get(slot)
+                if not info:
+                    return False
+                sub = _VG_XUSB_SUBMIT()
+                sub.Size = _vct.sizeof(_VG_XUSB_SUBMIT)
+                sub.SerialNo = info["serial"]
+                sub.Report.wButtons = int(buttons) & 0xFFFF
+                sub.Report.bLeftTrigger = max(0, min(255, int(lt)))
+                sub.Report.bRightTrigger = max(0, min(255, int(rt)))
+                sub.Report.sThumbLX = max(-32768, min(32767, int(lx)))
+                sub.Report.sThumbLY = max(-32768, min(32767, int(ly)))
+                sub.Report.sThumbRX = max(-32768, min(32767, int(rx)))
+                sub.Report.sThumbRY = max(-32768, min(32767, int(ry)))
+                ok, _ = self._ioctl(_VG_IOCTL_XUSB_SUBMIT, sub, timeout_ms=500)
+                return ok
+
+        def reset_all(self):
+            for s in list(self._slots.keys()):
+                try:
+                    self.update(s, 0, 0, 0, 0, 0, 0, 0)
+                except Exception:
+                    pass
+
+        def remove(self, slot):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                info = self._slots.pop(slot, None)
+                if not info:
+                    return
+                if info.get("stop"):
+                    _vk32.SetEvent(info["stop"])
+                try:
+                    un = _VG_SERIAL(_vct.sizeof(_VG_SERIAL), info["serial"])
+                    self._ioctl(_VG_IOCTL_UNPLUG, un, timeout_ms=2000)
+                except Exception:
+                    pass
+                thr = info.get("thr")
+                if thr and thr.is_alive():
+                    thr.join(timeout=0.5)
+                if info.get("stop"):
+                    _vk32.CloseHandle(info["stop"])
+                _log("虚拟 Xbox 360 手柄已拔出: slot=%d serial=%d" % (slot, info["serial"]))
+
+        def close(self):
+            for s in list(self._slots.keys()):
+                self.remove(s)
+            with self._lock:
+                if self._hbus:
+                    try:
+                        _vk32.CloseHandle(self._hbus)
+                    except Exception:
+                        pass
+                    self._hbus = None
+                if self._ev:
+                    try:
+                        _vk32.CloseHandle(self._ev)
+                    except Exception:
+                        pass
+                    self._ev = None
+
+else:
+    def gamepad_backend_info():
+        if os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK):
+            return "uinput", True, "/dev/uinput 虚拟 Xbox 手柄可用"
+        return "none", False, "未找到可写的 /dev/uinput（需加载 uinput 模块并赋予写权限）"
+
+    class _GamepadSession:
+        """Linux 虚拟 Xbox 360 手柄管理器（纯标准库 fcntl + /dev/uinput）。"""
+
+        _UI_SET_EVBIT = 0x40045564
+        _UI_SET_KEYBIT = 0x40045565
+        _UI_SET_ABSBIT = 0x40045567
+        _UI_DEV_CREATE = 0x5501
+        _UI_DEV_DESTROY = 0x5502
+        _EV_SYN, _EV_KEY, _EV_ABS = 0x00, 0x01, 0x03
+        # XUSB 位掩码 → Linux BTN_*（不含十字键，十字键走 ABS_HAT0X/Y）
+        _BTN_MAP = (
+            (0x1000, 0x130), (0x2000, 0x131), (0x4000, 0x133), (0x8000, 0x134),
+            (0x0100, 0x136), (0x0200, 0x137), (0x0020, 0x13A), (0x0010, 0x13B),
+            (0x0400, 0x13C), (0x0040, 0x13D), (0x0080, 0x13E),
+        )
+        # ABS_X=0, ABS_Y=1, ABS_Z=2(LT), ABS_RX=3, ABS_RY=4, ABS_RZ=5(RT), HAT0X=16, HAT0Y=17
+        _ABS_RANGES = {
+            0: (-32768, 32767), 1: (-32768, 32767), 2: (0, 255),
+            3: (-32768, 32767), 4: (-32768, 32767), 5: (0, 255),
+            16: (-1, 1), 17: (-1, 1),
+        }
+
+        def __init__(self, on_rumble=None):
+            self._lock = threading.Lock()
+            self._slots = {}
+            self._failed_msg = None
+
+        def add(self, slot, name=""):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                if slot in self._slots:
+                    return True, "uinput", "虚拟 Xbox 手柄 #%d 已就绪" % (slot + 1)
+                try:
+                    import fcntl
+                    fd = os.open("/dev/uinput", os.O_WRONLY | os.O_NONBLOCK)
+                except OSError as e:
+                    self._failed_msg = "打开 /dev/uinput 失败: %s" % e
+                    return False, "none", self._failed_msg
+                try:
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_SYN)
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_KEY)
+                    fcntl.ioctl(fd, self._UI_SET_EVBIT, self._EV_ABS)
+                    for _, code in self._BTN_MAP:
+                        fcntl.ioctl(fd, self._UI_SET_KEYBIT, code)
+                    absmax, absmin, absfuzz, absflat = [0] * 64, [0] * 64, [0] * 64, [0] * 64
+                    for ac, (lo, hi) in self._ABS_RANGES.items():
+                        fcntl.ioctl(fd, self._UI_SET_ABSBIT, ac)
+                        absmin[ac], absmax[ac] = lo, hi
+                    dev_name = b"Microsoft X-Box 360 pad"[:79].ljust(80, b"\x00")
+                    uud = struct.pack(
+                        "<80sHHHHI64i64i64i64i",
+                        dev_name, 0x0003, 0x045E, 0x028E, 0x0110, 0,
+                        *absmax, *absmin, *absfuzz, *absflat)
+                    os.write(fd, uud)
+                    fcntl.ioctl(fd, self._UI_DEV_CREATE)
+                except OSError as e:
+                    os.close(fd)
+                    self._failed_msg = "创建 uinput 手柄失败: %s" % e
+                    return False, "none", self._failed_msg
+                self._slots[slot] = fd
+                self._failed_msg = None
+                _log("Linux 虚拟 Xbox 360 手柄已接入: slot=%d (%s)" % (slot, name or "Xbox"))
+                return True, "uinput", "虚拟 Xbox 360 手柄 #%d 已接入" % (slot + 1)
+
+        def update(self, slot, buttons, lt, rt, lx, ly, rx, ry):
+            slot = max(0, min(3, int(slot)))
+            if slot not in self._slots:
+                if self._failed_msg:
+                    return False
+                if not self.add(slot)[0]:
+                    return False
+            with self._lock:
+                fd = self._slots.get(slot)
+                if fd is None:
+                    return False
+                b = int(buttons) & 0xFFFF
+                evs = []
+                for mask, code in self._BTN_MAP:
+                    evs.append((self._EV_KEY, code, 1 if (b & mask) else 0))
+                hat_x = (1 if (b & 0x0008) else 0) - (1 if (b & 0x0004) else 0)
+                hat_y = (1 if (b & 0x0002) else 0) - (1 if (b & 0x0001) else 0)
+                # Linux xpad 约定 ABS_Y/RY 向上为负，与 XInput 相反
+                ly_l = max(-32768, min(32767, -int(ly)))
+                ry_l = max(-32768, min(32767, -int(ry)))
+                for ac, val in (
+                    (0, max(-32768, min(32767, int(lx)))), (1, ly_l),
+                    (2, max(0, min(255, int(lt)))),
+                    (3, max(-32768, min(32767, int(rx)))), (4, ry_l),
+                    (5, max(0, min(255, int(rt)))),
+                    (16, hat_x), (17, hat_y),
+                ):
+                    evs.append((self._EV_ABS, ac, val))
+                evs.append((self._EV_SYN, 0, 0))
+                try:
+                    os.write(fd, b"".join(struct.pack("@llHHi", 0, 0, t, c, v) for t, c, v in evs))
+                    return True
+                except OSError:
+                    return False
+
+        def reset_all(self):
+            for s in list(self._slots.keys()):
+                self.update(s, 0, 0, 0, 0, 0, 0, 0)
+
+        def remove(self, slot):
+            slot = max(0, min(3, int(slot)))
+            with self._lock:
+                fd = self._slots.pop(slot, None)
+                if fd is not None:
+                    try:
+                        import fcntl
+                        fcntl.ioctl(fd, self._UI_DEV_DESTROY)
+                    except Exception:
+                        pass
+                    try:
+                        os.close(fd)
+                    except Exception:
+                        pass
+
+        def close(self):
+            for s in list(self._slots.keys()):
+                self.remove(s)
+
+
 _QPC_HZ = _qpc_freq()
 
 
@@ -3429,39 +3914,43 @@ def _send_frame(tls, sw, sh, scale, rects, raw, full, level):
     n = len(raw)
     bounds = [(a, min(a + CH, n)) for a in range(0, n, CH)]
     head = _frame_header(sw, sh, scale, rects, full, len(bounds), n)
-    t_s0 = time.perf_counter()
-    tls.sendall(struct.pack(">I", len(head)) + head)
-    sent = 4 + len(head)
     if n <= _DESKTOP_SYNC_MAX:
-        # 小帧（鼠标移动、局部刷新这类最常见的交互帧）就地同步压缩：
-        # 丢给线程池要等它被调度，在 CPU 紧张的机器上反而比压缩本身还慢
+        # 小帧（鼠标移动、局部刷新这类最常见的交互帧）就地同步压缩，
+        # 并把帧头与所有分块拼成一次 sendall：省去多次 TLS 记录头与 TCP 分片。
+        parts = [struct.pack(">I", len(head)), head]
         for a, b in bounds:
             c = zlib.compress(raw[a:b], level)
             if len(c) >= (b - a) * 0.90:
                 c = raw[a:b]
-            tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                                  struct.pack(">II", len(c), b - a), c]))
-            sent += 4 + 8 + len(c)
-        return sent, time.perf_counter() - t_s0
+            parts.append(struct.pack(">III", len(c) + 8, len(c), b - a))
+            parts.append(c)
+        blob = b"".join(parts)
+        t_s0 = time.perf_counter()
+        tls.sendall(blob)
+        return len(blob), time.perf_counter() - t_s0
     pool = _zpool()
-    # 后面的块先丢给线程池在后台压，当前线程就地压首块并立刻发出：
-    # 首块如果也走线程池，就得先等它被调度，这段等待比压缩本身还长
+    # 后面的块先丢给线程池在后台压，当前线程就地压首块，并把帧头 + 首块合并一次发出
     futs = [pool.submit(zlib.compress, raw[a:b], level) for a, b in bounds[1:]]
     a, b = bounds[0]
     c = zlib.compress(raw[a:b], level)
     if len(c) >= (b - a) * 0.90:
         c = raw[a:b]
-    tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                          struct.pack(">II", len(c), b - a), c]))
-    sent += 4 + 8 + len(c)
+    first_blob = b"".join([struct.pack(">I", len(head)), head,
+                           struct.pack(">III", len(c) + 8, len(c), b - a), c])
+    t_s0 = time.perf_counter()
+    tls.sendall(first_blob)
+    t_send = time.perf_counter() - t_s0
+    sent = len(first_blob)
     for (a, b), f in zip(bounds[1:], futs):
         c = f.result()
         if len(c) >= (b - a) * 0.90:
             c = raw[a:b]
-        tls.sendall(b"".join([struct.pack(">I", len(c) + 8),
-                              struct.pack(">II", len(c), b - a), c]))
-        sent += 4 + 8 + len(c)
-    return sent, time.perf_counter() - t_s0
+        blk = b"".join([struct.pack(">III", len(c) + 8, len(c), b - a), c])
+        t_s0 = time.perf_counter()
+        tls.sendall(blk)
+        t_send += time.perf_counter() - t_s0
+        sent += len(blk)
+    return sent, t_send
 
 
 def _png_chunk(tag, payload):
@@ -3513,6 +4002,11 @@ def desktop_stream_loop(tls, rec):
         # 早点回收线程与 40MB 位图（以前是 600 秒，孤儿会话会把内存吃光导致抓屏失败）
         tls.settimeout(20)
         wake = rec.setdefault("wake", threading.Event())
+        ack_ev = rec.setdefault("ack_ev", threading.Event())
+        ev_q = rec.setdefault("stream_events", queue.Queue())
+        use_ack = bool(rec.get("use_ack"))
+        sent_seq = 0
+        max_inflight = 2           # 在途帧窗口：满管线同时把排队延迟锁死在 1~2 帧内
         grab = _Grabber()
         mons = rec.get("mons") or _monitors_or_default()
         if not mons:                              # 理论上不会发生，防御性兜底
@@ -3554,7 +4048,15 @@ def desktop_stream_loop(tls, rec):
             if triggered:
                 active_until = hot_until = time.perf_counter() + 0.15
                 # 稍等系统把注入的事件派发出去（抓屏本身会等到下一次桌面合成）
-                _hsleep(0.002)
+                _hsleep(0.001)
+            if use_ack and sent_seq - rec.get("acked_seq", 0) >= max_inflight:
+                # 在途帧已达窗口上限：等控制端消费完再抓新屏，防止 TCP/Wi-Fi 积压旧帧
+                t_w = time.perf_counter()
+                while sent_seq - rec.get("acked_seq", 0) >= max_inflight:
+                    if rec.get("input_closed") or time.perf_counter() - t_w > 0.35:
+                        break
+                    ack_ev.wait(0.03)
+                    ack_ev.clear()
             mons = rec.get("mons") or mons                 # 可能被 mon 操作替换
             want_idx = max(0, min(int(rec.get("mon") or 0), len(mons) - 1))
             mon_changed = want_idx != mon_idx
@@ -3668,6 +4170,11 @@ def desktop_stream_loop(tls, rec):
                 if txt is not None and txt != clip_last:
                     clip_last = txt
                     send_msg(tls, {"op": "clip", "text": txt})
+            while True:
+                try:
+                    send_msg(tls, ev_q.get_nowait())
+                except queue.Empty:
+                    break
             if not rects:
                 idle = min(idle * 1.6 + 0.004, 0.05)
                 changed_last = False
@@ -3682,14 +4189,17 @@ def desktop_stream_loop(tls, rec):
             raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
             t_ext = time.perf_counter() - t0
             nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
+            sent_seq += 1
+            rec["sent_seq"] = sent_seq
             t_proc = time.perf_counter() - t0
             t_enc = t_proc - t_send               # 编码耗时（不含网络发送）
             rec["stat"] = {"ms": t_proc * 1000, "enc": t_enc * 1000,
                            "send": t_send * 1000, "scale": scale,
                            "rects": len(rects), "bytes": nbytes}
-            # 链路是否跟不上：一帧的发送比帧周期还长，说明数据在 TCP 里积压，
+            # 链路是否跟不上：一帧的发送比帧周期还长，或在途帧达到窗口上限，说明对端/链路来不及消化，
             # 这时再按帧率上限猛灌只会让"输入→画面"延迟越堆越高（实测 p90 312ms）。
-            link_behind = t_send > budget
+            inflight = (sent_seq - rec.get("acked_seq", 0)) if use_ack else 0
+            link_behind = (t_send > budget) or (inflight >= max_inflight)
             rec["link_behind"] = link_behind
             if _DEBUG_DT:
                 print("[DT]     发帧 rects=%d %.0fKB 合计=%.1fms scale=%d (抓屏 %.1f 差分 %.1f 提取 %.1f 发送 %.1f)"
@@ -3757,14 +4267,31 @@ def _notify_stream_end(tls, msg):
 
 
 def desktop_input_loop(tls, rec):
-    """远程桌面输入：收控制端键鼠事件并注入；唤醒画面流；仅查看模式忽略注入。"""
+    """远程桌面输入：收控制端键鼠/Xbox 手柄事件并注入；唤醒画面流；仅查看模式忽略注入。"""
+    wake = rec.setdefault("wake", threading.Event())
+    ev_q = rec.setdefault("stream_events", queue.Queue())
+
+    def _push_stream(msg):
+        ev_q.put(msg)
+        wake.set()
+
+    def _on_rumble(slot, lm, sm):
+        _push_stream({"op": "rumble", "id": slot, "lm": lm, "sm": sm})
+
+    pads = _GamepadSession(on_rumble=_on_rumble)
     try:
         tls.settimeout(1800)
-        wake = rec.setdefault("wake", threading.Event())
+        ack_ev = rec.setdefault("ack_ev", threading.Event())
         down = set()                      # 远端仍处于按下状态的按键，失焦时统一释放
         while True:
             m = recv_msg(tls)
             op = m.get("op")
+            if op == "ack":
+                seq = int(m.get("seq") or 0)
+                if seq > rec.get("acked_seq", 0):
+                    rec["acked_seq"] = seq
+                    ack_ev.set()
+                continue
             if op == "bye":
                 send_msg(tls, {"ok": True})
                 return
@@ -3785,7 +4312,7 @@ def desktop_input_loop(tls, rec):
                     rec["resync"] = True            # 流循环据此强制发全帧
                     wake.set()
                 continue
-            if op == "release":           # 控制端窗口失焦：松开所有键和鼠标键
+            if op == "release":           # 控制端窗口失焦：松开所有键、鼠标键与手柄输入
                 for vk in list(down):
                     try:
                         inject_key(vk, up=True)
@@ -3797,6 +4324,7 @@ def desktop_input_loop(tls, rec):
                         inject_button(btn, False)
                     except Exception:
                         pass
+                pads.reset_all()
                 continue
             if op == "clip":
                 if not rec.get("ro"):
@@ -3809,10 +4337,19 @@ def desktop_input_loop(tls, rec):
             if op == "view":
                 rec["ro"] = bool(m.get("ro"))
                 continue
+            if op == "pad_del":
+                pads.remove(int(m.get("id") or 0))
+                continue
             if rec.get("ro"):
                 continue
-            if rec.get("paused") and op in ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku"):
-                continue        # 画面暂停时看不到远端，注入键鼠等于盲操作，屏蔽掉
+            if op == "pad_add":
+                slot = max(0, min(3, int(m.get("id") or 0)))
+                ok, backend, msg = pads.add(slot, str(m.get("name") or ""))
+                _push_stream({"op": "pad_status", "id": slot, "ok": ok,
+                              "backend": backend, "msg": msg})
+                continue
+            if rec.get("paused") and op in ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad"):
+                continue        # 画面暂停时看不到远端，注入键鼠/手柄等于盲操作，屏蔽掉
             try:
                 if op == "mm":
                     # 控制端发来的是"当前显示器画面内"的坐标；还原成虚拟屏坐标。
@@ -3849,6 +4386,13 @@ def desktop_input_loop(tls, rec):
                             down.add(vk)
                         else:
                             down.discard(vk)
+                elif op == "pad":       # Xbox 360 虚拟手柄状态帧
+                    slot = max(0, min(3, int(m.get("id") or 0)))
+                    pads.update(slot,
+                                int(m.get("b") or 0),
+                                int(m.get("lt") or 0), int(m.get("rt") or 0),
+                                int(m.get("lx") or 0), int(m.get("ly") or 0),
+                                int(m.get("rx") or 0), int(m.get("ry") or 0))
                 else:
                     continue
                 wake.set()
@@ -3860,6 +4404,16 @@ def desktop_input_loop(tls, rec):
     except (ConnectionError, ssl.SSLError, socket.timeout, OSError, ValueError):
         pass
     finally:
+        rec["input_closed"] = True
+        try:
+            rec.get("ack_ev") and rec["ack_ev"].set()
+            rec.get("wake") and rec["wake"].set()
+        except Exception:
+            pass
+        try:
+            pads.close()
+        except Exception:
+            pass
         try:
             tls.close()
         except Exception:
@@ -4028,6 +4582,22 @@ class Cli:
         if r.get("cwd"):
             self.cwd_srv = r["cwd"]
         return r
+
+    def ping_ms(self):
+        """测一次控制通道往返延迟（ms）。兼容老版服务端（无 op_ping 时自动回退 pwd）。"""
+        op = getattr(self, "_ping_op", "ping")
+        t0 = time.perf_counter()
+        try:
+            with self.ctl_lock:
+                send_msg(self.tls, {"op": op})
+                r = recv_msg(self.tls)
+        except Exception:
+            return None
+        ms = (time.perf_counter() - t0) * 1000.0
+        if not r.get("ok") and op == "ping":
+            self._ping_op = "pwd"
+            return self.ping_ms()
+        return ms if r.get("ok") else None
 
     def reopen(self):
         """断线重连（复用原密码与指纹信任）。"""
@@ -5001,18 +5571,22 @@ class DesktopSession:
     只把 dirty 矩形从缓冲搬到显示面（GDI DIB 或 Tk 图像）。
     """
 
-    INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku")
+    INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
-        r = cli.call("desktop_begin", quality=quality)
+        r = cli.call("desktop_begin", quality=quality, ack=True)
         self.cli = cli
         self.token = r["token"]
         self.quality = r.get("quality") or quality
         self.monitors = r.get("monitors") or []      # [{x,y,w,h,primary}]
         self.mon = 0
+        self._use_ack = bool(r.get("ack"))
+        self._recv_seq = 0
         self.s_in = cli._data_conn()
+        _tune_desktop_sock(self.s_in)
         send_msg(self.s_in, {"token": self.token, "mode": "desktop_input"})
         self.s_view = cli._data_conn()
+        _tune_desktop_sock(self.s_view)
         send_msg(self.s_view, {"token": self.token, "mode": "desktop_stream"})
         self.s_view.settimeout(600)
         self.lock = threading.Lock()
@@ -5032,6 +5606,10 @@ class DesktopSession:
         self._self_close = False      # True = 本端主动关的，别再报"对端关闭"
         self._pend_in = 0.0              # 最早一笔尚未得到画面确认的输入时刻
         self._lat = None                 # 最近一次测得的输入→画面延迟（ms）
+        self.rtt_ms = None               # 实时网络 RTT（ms，ping 探测）
+        self.jitter_ms = 0.0             # RTT 抖动（ms）
+        self.rtt_fail = 0                # 连续探测失败次数
+        self._stop_ev = threading.Event()
         self._q = queue.Queue()
         self._alive = True
         self.input({"op": "clipsync", "on": bool(clip_sync)})
@@ -5039,6 +5617,8 @@ class DesktopSession:
         self.thread.start()
         self.sender = threading.Thread(target=self._sender, daemon=True)
         self.sender.start()
+        self.pinger = threading.Thread(target=self._pinger, daemon=True)
+        self.pinger.start()
 
     # ---- 后台：收包 + 解码 ----
     def _recv_packet(self):
@@ -5133,6 +5713,9 @@ class DesktopSession:
             self.gen += 1
             self.frames += 1
             self.bytes_in += wire
+        if self._use_ack:
+            self._recv_seq += 1
+            self._q.put({"op": "ack", "seq": self._recv_seq})
         p = self._pend_in                 # 这帧就是那笔输入带来的画面更新
         if p:
             self._pend_in = 0.0
@@ -5164,24 +5747,37 @@ class DesktopSession:
                     return
                 continue
             batch = [first]
-            _hsleep(0.002)                      # 合并窗口：攒 2ms 内的鼠标移动（普通 sleep 实际会等 15ms）
+            # 立即取空队列里已积压的事件（不再无条件睡 2ms，按键/点击/ACK 零等待发出）
             while True:
                 try:
                     batch.append(self._q.get_nowait())
                 except queue.Empty:
                     break
             out = []
+            last_ack = None
             i = 0
             while i < len(batch):
                 m = batch[i]
-                if m.get("op") == "mm":
+                op = m.get("op")
+                if op == "ack":
+                    last_ack = m             # 多条 ACK 只留最新序号
+                    i += 1
+                    continue
+                if op == "mm":
+                    # 连续绝对移动只留最新位置；中间的 ACK 跳过（最后统一补发最新序号）
+                    last = m
                     j = i + 1
-                    while j < len(batch) and batch[j].get("op") == "mm":
+                    while j < len(batch):
+                        nop = batch[j].get("op")
+                        if nop == "mm":
+                            last = batch[j]
+                        elif nop != "ack":
+                            break
                         j += 1
-                    out.append(batch[j - 1])      # 连续绝对移动只留最新位置
+                    out.append(last)
                     i = j
                     continue
-                if m.get("op") == "mr":
+                if op == "mr":
                     dx = int(m.get("dx") or 0)
                     dy = int(m.get("dy") or 0)
                     j = i + 1
@@ -5195,12 +5791,31 @@ class DesktopSession:
                     continue
                 out.append(m)
                 i += 1
+            if last_ack is not None:
+                out.append(last_ack)
             try:
-                for m in out:
-                    send_msg(self.s_in, m)
+                # 合并成一次 sendall：减少 TLS 记录头与 TCP 分片开销
+                blob = b"".join([_pack_msg(m) for m in out])
+                self.s_in.sendall(blob)
             except (ConnectionError, ssl.SSLError, socket.timeout, OSError) as e:
                 self.err = self.err or str(e)
                 self.closed = True
+                return
+
+    def _pinger(self):
+        """每秒测一次控制通道 RTT，供右上角延迟与网络质量 HUD 展示。"""
+        prev = None
+        while self._alive and not self.closed:
+            ms = self.cli.ping_ms()
+            if ms is not None:
+                self.rtt_fail = 0
+                if prev is not None:
+                    self.jitter_ms = self.jitter_ms * 0.6 + abs(ms - prev) * 0.4
+                prev = ms
+                self.rtt_ms = ms
+            else:
+                self.rtt_fail += 1
+            if self._stop_ev.wait(1.0):
                 return
 
     def set_quality(self, q):
@@ -5235,6 +5850,7 @@ class DesktopSession:
     def close(self):
         self._self_close = True
         self._alive = False
+        self._stop_ev.set()
         try:
             send_msg(self.s_in, {"op": "bye"})
         except Exception:
@@ -6274,6 +6890,23 @@ if os.name == "nt":
                                      _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
                                      _ct.c_void_p, _ct.c_void_p, _wt.UINT, _wt.DWORD]
     _gdi32.DeleteObject.argtypes = [_ct.c_void_p]
+    try:
+        _msimg32 = _ct.windll.msimg32
+        _msimg32.AlphaBlend.restype = _wt.BOOL
+        _msimg32.AlphaBlend.argtypes = [
+            _wt.HDC, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+            _wt.HDC, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _wt.DWORD]
+    except Exception:
+        _msimg32 = None
+    _gdi32.CreateFontW.restype = _ct.c_void_p
+    _gdi32.CreateFontW.argtypes = [
+        _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int, _ct.c_int,
+        _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.DWORD,
+        _wt.DWORD, _wt.DWORD, _wt.DWORD, _wt.LPCWSTR]
+    _gdi32.SetBkMode.argtypes = [_wt.HDC, _ct.c_int]
+    _gdi32.SetTextColor.argtypes = [_wt.HDC, _wt.DWORD]
+    _gdi32.GetTextExtentPoint32W.argtypes = [_wt.HDC, _wt.LPCWSTR, _ct.c_int, _ct.POINTER(_wt.SIZE)]
+    _user32.DrawTextW.argtypes = [_wt.HDC, _wt.LPCWSTR, _ct.c_int, _ct.POINTER(_wt.RECT), _wt.UINT]
     _GDI_CLASS = "RatDeskRemoteView"
 
     # 光标形状 → 系统光标 ID
@@ -6324,7 +6957,8 @@ if os.name == "nt":
         def __init__(self, hwnd_parent):
             self.hwnd = None
             self.hdc = None
-            self.buf = None                 # bytes，BGRX
+            self.buf = None                 # bytes/bytearray 标志（像素直接拷入 DIB，不再多留一份 16MB 副本）
+            self.has_frame = False
             self.src_w = self.src_h = 0
             self.view_w = self.view_h = 1
             self.dest = (0, 0, 1, 1)        # 画面在客户区里的位置（保持比例居中）
@@ -6332,6 +6966,9 @@ if os.name == "nt":
             self.host = None                # DesktopFrame，用于回调尺寸变化
             self.dib = (None, None, None, 0)   # 承载当前帧的 DIB：(内存DC, 位图, 像素地址, 字节数)
             self.bmi = None
+            self._hud = None                # (lat_txt, sub_txt, bars, rgb)
+            self._hud_bg = (None, None, 0, 0)  # (md, hdib, w, h) 预渲染半透明圆角胶囊
+            self._hud_font = (None, 0)      # (hfont, height)
             _ensure_view_class()
             # WS_EX_TRANSPARENT(0x20)：子窗口只负责"显示"，把鼠标命中测试交给父窗口，
             # 这样 Tk 的 <Motion>/<Button> 绑定才能收到事件并转发到远端。
@@ -6393,14 +7030,176 @@ if os.name == "nt":
             dw, dh = max(1, int(self.src_w * s)), max(1, int(self.src_h * s))
             self.dest = ((self.view_w - dw) // 2, (self.view_h - dh) // 2, dw, dh)
 
-        def set_frame(self, buf, w, h):
-            """换上新的一帧（整帧 BGRX）。"""
+        def upload_frame(self, buf, w, h):
+            """零中间副本把帧像素直接拷进 DIB（在 ds.lock 内调用，释放锁后再 paint）。"""
             new_size = (w, h) != (self.src_w, self.src_h) or self.dib[2] is None
             if new_size:
                 self._make_dib(w, h)
-            self.buf, self.src_w, self.src_h = buf, w, h
+            self.src_w, self.src_h = w, h
+            n = min(len(buf), self.dib[3])
+            if isinstance(buf, bytearray):
+                src = (_ct.c_char * n).from_buffer(buf)
+                _ct.memmove(self.dib[2], src, n)
+            else:
+                _ct.memmove(self.dib[2], buf, n)
+            self.has_frame = True
             self._recalc_dest()
+            return new_size
+
+        def set_frame(self, buf, w, h):
+            """换上新的一帧（整帧 BGRX）。"""
+            new_size = self.upload_frame(buf, w, h)
             self.paint(clear=new_size)            # 换分辨率才清屏，常规出帧不清
+
+        def set_hud(self, lat_txt, sub_txt, bars, rgb):
+            """更新右上角实时延迟与网络质量 HUD（仅变化时重绘）。"""
+            cur = (lat_txt, sub_txt, bars, rgb)
+            if cur == self._hud:
+                return
+            self._hud = cur
+            if self.hwnd:
+                self.paint(clear=False)
+
+        def _ensure_hud_bg(self, w, h):
+            """预渲染一张极小的 32 位预乘 Alpha 圆角胶囊背景（仅尺寸变化时重建）。"""
+            if self._hud_bg[0] and self._hud_bg[2] == w and self._hud_bg[3] == h:
+                return self._hud_bg[0]
+            if self._hud_bg[1]:
+                try:
+                    _gdi32.DeleteObject(self._hud_bg[1])
+                    _gdi32.DeleteDC(self._hud_bg[0])
+                except Exception:
+                    pass
+                self._hud_bg = (None, None, 0, 0)
+            hdc = _user32.GetDC(None)
+            md = _gdi32.CreateCompatibleDC(hdc)
+            bmi = _BMIH()
+            bmi.biSize = _ct.sizeof(_BMIH)
+            bmi.biWidth, bmi.biHeight = w, -h
+            bmi.biPlanes, bmi.biBitCount = 1, 32
+            bits = _ct.c_void_p()
+            hdib = _gdi32.CreateDIBSection(hdc, _ct.byref(bmi), 0, _ct.byref(bits), None, 0)
+            _user32.ReleaseDC(None, hdc)
+            if not hdib or not bits.value:
+                if hdib:
+                    _gdi32.DeleteObject(hdib)
+                _gdi32.DeleteDC(md)
+                return None
+            _gdi32.SelectObject(md, hdib)
+            rad = min(h // 2, max(6, h // 3))
+            # 预乘 BGRA：深蓝黑半透明底 (#0F1420 @ 72%) + 1px 淡边框 (#475569 @ 78%)
+            buf = bytearray(w * h * 4)
+            ba, bb, bg, br = 184, 32 * 184 // 255, 20 * 184 // 255, 15 * 184 // 255
+            ea, eb, eg, er = 200, 105 * 200 // 255, 85 * 200 // 255, 71 * 200 // 255
+            r_out = rad - 0.5
+            r_in = max(0.0, r_out - 1.0)
+            r_out2, r_in2 = r_out * r_out, r_in * r_in
+            for yy in range(h):
+                dy = 0.0
+                if yy < rad:
+                    dy = rad - 0.5 - yy
+                elif yy >= h - rad:
+                    dy = yy - (h - rad - 0.5)
+                row = yy * w * 4
+                for xx in range(w):
+                    dx = 0.0
+                    if xx < rad:
+                        dx = rad - 0.5 - xx
+                    elif xx >= w - rad:
+                        dx = xx - (w - rad - 0.5)
+                    if dx > 0.0 and dy > 0.0:
+                        d2 = dx * dx + dy * dy
+                        if d2 > r_out2:
+                            continue
+                        border = d2 >= r_in2
+                    else:
+                        border = (xx == 0 or xx == w - 1 or yy == 0 or yy == h - 1)
+                    o = row + xx * 4
+                    if border:
+                        buf[o], buf[o + 1], buf[o + 2], buf[o + 3] = eb, eg, er, ea
+                    else:
+                        buf[o], buf[o + 1], buf[o + 2], buf[o + 3] = bb, bg, br, ba
+            src = (_ct.c_char * len(buf)).from_buffer(buf)
+            _ct.memmove(bits.value, src, len(buf))
+            self._hud_bg = (md, hdib, w, h)
+            return md
+
+        def _ensure_hud_font(self, fh):
+            if self._hud_font[0] and self._hud_font[1] == fh:
+                return self._hud_font[0]
+            if self._hud_font[0]:
+                try:
+                    _gdi32.DeleteObject(self._hud_font[0])
+                except Exception:
+                    pass
+            hf = _gdi32.CreateFontW(-fh, 0, 0, 0, 600, 0, 0, 0, 1, 0, 0, 5, 0, "Segoe UI")
+            self._hud_font = (hf, fh)
+            return hf
+
+        def _draw_hud(self, hdc):
+            """在右上角绘制紧凑半透明延迟与网络质量胶囊（按窗口大小自适应，鼠标穿透）。"""
+            hud = self._hud
+            if not hud or self.view_w < 160 or self.view_h < 90:
+                return
+            lat_txt, sub_txt, bars, rgb = hud
+            sc = max(0.75, min(1.25, min(self.view_w, self.view_h) / 960.0))
+            fh = max(11, int(round(13 * sc)))
+            ph = max(20, int(round(24 * sc)))
+            px = max(7, int(round(9 * sc)))
+            gap = max(5, int(round(6 * sc)))
+            margin = max(8, int(round(10 * sc)))
+            bw = max(2, int(round(2.5 * sc)))
+            bgap = max(2, int(round(2 * sc)))
+            bars_w = 4 * bw + 3 * bgap
+            hf = self._ensure_hud_font(fh)
+            old_f = _gdi32.SelectObject(hdc, hf) if hf else None
+            try:
+                sz1, sz2 = _wt.SIZE(), _wt.SIZE()
+                _gdi32.GetTextExtentPoint32W(hdc, lat_txt, len(lat_txt), _ct.byref(sz1))
+                if sub_txt:
+                    _gdi32.GetTextExtentPoint32W(hdc, sub_txt, len(sub_txt), _ct.byref(sz2))
+                pw = px + bars_w + gap + sz1.cx + sz2.cx + px
+                x0 = max(4, self.view_w - pw - margin)
+                y0 = margin
+                bg_md = self._ensure_hud_bg(pw, ph)
+                if bg_md and _msimg32 is not None:
+                    # AC_SRC_OVER(0) | (0<<8) | (255<<16) | (AC_SRC_ALPHA(1)<<24)
+                    _msimg32.AlphaBlend(hdc, x0, y0, pw, ph, bg_md, 0, 0, pw, ph, 0x01FF0000)
+                else:
+                    hbr = _gdi32.CreateSolidBrush(0x0020140F)
+                    rc = _wt.RECT(x0, y0, x0 + pw, y0 + ph)
+                    _user32.FillRect(hdc, _ct.byref(rc), hbr)
+                    _gdi32.DeleteObject(hbr)
+                # 4 格递增信号柱
+                c_on = (rgb[2] << 16) | (rgb[1] << 8) | rgb[0]
+                c_off = 0x00695547
+                br_on = _gdi32.CreateSolidBrush(c_on)
+                br_off = _gdi32.CreateSolidBrush(c_off)
+                max_bh = max(8, int(round(11 * sc)))
+                by_bot = y0 + (ph + max_bh) // 2
+                bx = x0 + px
+                try:
+                    for i in range(4):
+                        bh = max(3, int(round(max_bh * (0.36 + 0.213 * i))))
+                        rc = _wt.RECT(bx, by_bot - bh, bx + bw, by_bot)
+                        _user32.FillRect(hdc, _ct.byref(rc), br_on if i < bars else br_off)
+                        bx += bw + bgap
+                finally:
+                    _gdi32.DeleteObject(br_on)
+                    _gdi32.DeleteObject(br_off)
+                # 延迟数字（分级着色）+ 帧率（浅灰）
+                _gdi32.SetBkMode(hdc, 1)
+                tx = x0 + px + bars_w + gap
+                _gdi32.SetTextColor(hdc, c_on)
+                rc1 = _wt.RECT(tx, y0, tx + sz1.cx + 2, y0 + ph)
+                _user32.DrawTextW(hdc, lat_txt, len(lat_txt), _ct.byref(rc1), 0x24)   # SINGLELINE | VCENTER
+                if sub_txt:
+                    _gdi32.SetTextColor(hdc, 0x00E1D5CB)
+                    rc2 = _wt.RECT(tx + sz1.cx, y0, x0 + pw - px + 2, y0 + ph)
+                    _user32.DrawTextW(hdc, sub_txt, len(sub_txt), _ct.byref(rc2), 0x24)
+            finally:
+                if old_f:
+                    _gdi32.SelectObject(hdc, old_f)
 
         def _make_dib(self, w, h):
             """预分配一块 DIB 用来承载当前帧：避免每帧新建 8MB 缓冲。"""
@@ -6442,9 +7241,7 @@ if os.name == "nt":
                 hdc = _user32.GetDC(self.hwnd)
                 if not hdc:
                     return
-                if self.buf and self.dib[2]:
-                    # 帧像素拷进 DIB 一次，缩放由显卡/GDI 完成
-                    _ct.memmove(self.dib[2], self.buf, min(len(self.buf), self.dib[3]))
+                if self.has_frame and self.dib[2]:
                     _gdi32.SetStretchBltMode(hdc, 4)      # HALFTONE：缩小显示时平滑，不糊
                     r = _gdi32.StretchDIBits(hdc, x, y, w, h, 0, 0, self.src_w, self.src_h,
                                              _ct.c_void_p(self.dib[2]), _ct.byref(self.bmi), 0,
@@ -6458,6 +7255,7 @@ if os.name == "nt":
                           file=sys.stderr, flush=True)
                 if clear:
                     self._clear_outside(hdc)
+                self._draw_hud(hdc)
             finally:
                 if hdc:
                     _user32.ReleaseDC(self.hwnd, hdc)
@@ -6468,7 +7266,7 @@ if os.name == "nt":
             r = _wt.RECT()
             _user32.GetClientRect(self.hwnd, _ct.byref(r))
             x, y, w, h = self.dest
-            if not (self.buf and self.dib[2]):
+            if not (self.has_frame and self.dib[2]):
                 x = y = w = h = 0
             parts = ((0, 0, r.right, y),
                      (0, y + h, r.right, r.bottom - (y + h)),
@@ -6543,6 +7341,19 @@ if os.name == "nt":
             return _user32.DefWindowProcW(hwnd, msg, wp, lp)
 
         def close(self):
+            if self._hud_bg[1]:
+                try:
+                    _gdi32.DeleteObject(self._hud_bg[1])
+                    _gdi32.DeleteDC(self._hud_bg[0])
+                except Exception:
+                    pass
+                self._hud_bg = (None, None, 0, 0)
+            if self._hud_font[0]:
+                try:
+                    _gdi32.DeleteObject(self._hud_font[0])
+                except Exception:
+                    pass
+                self._hud_font = (None, 0)
             if self.dib[1]:
                 try:
                     _gdi32.DeleteObject(self.dib[1])
@@ -6706,15 +7517,28 @@ elif _X11_OK:
             dw, dh = max(1, int(self.src_w * s)), max(1, int(self.src_h * s))
             self.dest = ((self.view_w - dw) // 2, (self.view_h - dh) // 2, dw, dh)
 
-        def set_frame(self, buf, w, h):
-            """换上新的一帧（整帧 BGRX）。"""
-            if (w, h) != (self.src_w, self.src_h) or self._img is None:
+        def upload_frame(self, buf, w, h):
+            new_size = (w, h) != (self.src_w, self.src_h) or self._img is None
+            if new_size:
                 self._make_frame(w, h)
                 self.src_w, self.src_h = w, h
-            self.buf = buf
-            _ct.memmove(self._img.contents.data, buf, min(len(buf), w * h * 4))
+            self.buf = True
+            n = min(len(buf), w * h * 4)
+            if isinstance(buf, bytearray):
+                src = (_ct.c_char * n).from_buffer(buf)
+                _ct.memmove(self._img.contents.data, src, n)
+            else:
+                _ct.memmove(self._img.contents.data, buf, n)
             self._recalc_dest()
+            return new_size
+
+        def set_frame(self, buf, w, h):
+            """换上新的一帧（整帧 BGRX）。"""
+            self.upload_frame(buf, w, h)
             self.paint()
+
+        def set_hud(self, lat_txt, sub_txt, bars, rgb):
+            pass
 
         def paint(self):
             if not self._img or self.buf is None:
@@ -8189,8 +9013,28 @@ def gui_main():
                 if is_current():
                     self.root.after(5, present)
 
-            # 状态栏 1 秒刷新一次：分辨率/帧率/带宽/延迟
-            stat = {"t": time.perf_counter(), "f": 0, "b": 0}
+            # 状态栏与右上角 HUD 每 1 秒刷新一次：分辨率/帧率/带宽/延迟/网络质量
+            stat = {"t": time.perf_counter(), "f": 0, "b": 0, "fps": 0}
+
+            def net_quality(rtt, jitter, fail):
+                if fail >= 2:
+                    return 1, (239, 68, 68), "超时"
+                if rtt is None:
+                    return 0, (148, 163, 184), "--"
+                if rtt < 25 and jitter < 15:
+                    return 4, (34, 197, 94), "极佳"
+                if rtt < 60:
+                    return 3, (132, 204, 22), "良好"
+                if rtt < 120:
+                    return 2, (245, 158, 11), "一般"
+                return 1, (239, 68, 68), "较差"
+
+            # Linux/X11 没有 Win32 GDI HUD 时用轻量 Tk 胶囊显示在右上角
+            tk_hud = None
+            if not _DESKTOP_OK:
+                tk_hud = tk.Label(holder, text="连接中…", bg="#0f1420", fg="#94a3b8",
+                                  font=(MONO, 9, "bold"), padx=8, pady=2, bd=1, relief="solid")
+                tk_hud.place(relx=1.0, x=-10, y=10, anchor="ne")
 
             def status_loop():
                 if not is_current():
@@ -8198,18 +9042,40 @@ def gui_main():
                 if ds.closed or not (self.dwin and self.dwin.winfo_exists()):
                     return
                 now = time.perf_counter()
-                if now - stat["t"] >= 1.0:
+                if now - stat["t"] >= 0.8:
                     dt = now - stat["t"]
+                    fps = int(round((ds.frames - stat["f"]) / dt))
+                    stat["fps"] = fps
                     hist = sorted(state.get("lat_hist") or [])
-                    lat_txt = ("%.0fms" % hist[len(hist) // 2]) if hist else "--"
+                    rtt = ds.rtt_ms
+                    bars, rgb, qname = net_quality(rtt, ds.jitter_ms, ds.rtt_fail)
+                    if ds.rtt_fail >= 2:
+                        lat_txt = "超时"
+                    elif rtt is not None:
+                        lat_txt = "%dms" % max(1, int(round(rtt)))
+                    elif hist:
+                        lat_txt = "%.0fms" % hist[len(hist) // 2]
+                    else:
+                        lat_txt = "--"
+                    sub_txt = " · %s" % qname if ds.paused else (" · %s · %dfps" % (qname, fps))
+                    try:
+                        view.set_hud(lat_txt, sub_txt, bars, rgb)
+                    except Exception:
+                        pass
+                    if tk_hud is not None:
+                        try:
+                            hx = "#%02x%02x%02x" % rgb
+                            tk_hud.configure(text="%s%s" % (lat_txt, sub_txt), fg=hx)
+                        except Exception:
+                            pass
                     if ds.paused:
                         v_stat.set("已暂停：%s（解锁后自动恢复）" % (ds.paused[1] or ds.paused[0]))
                     else:
-                        v_stat.set("%dx%d  %d帧/s  %s/s  延迟 %s"
+                        v_stat.set("%dx%d  %d帧/s  %s/s  RTT %s(%s)"
                                    % (ds.w * ds.scale, ds.h * ds.scale,
-                                      (ds.frames - stat["f"]) / dt,
+                                      fps,
                                       human_size((ds.bytes_in - stat["b"]) / dt),
-                                      lat_txt))
+                                      lat_txt, qname))
                     stat["t"], stat["f"], stat["b"] = now, ds.frames, ds.bytes_in
                     holder.focus_set()
                 self.root.after(200, status_loop)
@@ -8233,6 +9099,7 @@ def gui_main():
                 state.setdefault("lat_hist", []).append(lat)
                 if len(state["lat_hist"]) > 60:
                     del state["lat_hist"][:-60]
+            new_size = False
             with ds.lock:
                 if not ds.gen:
                     return
@@ -8245,9 +9112,10 @@ def gui_main():
                     # 尺寸/缩放变了（auto 升降档）：记录下来，画质突变的排查全靠它
                     _vlog("画面尺寸 %dx%d → %dx%d (scale=%d)"
                           % (state["size"][0], state["size"][1], w, h, ds.scale))
-                # 缩放后的整帧 blit 只要 8ms 左右，比逐块拼图更简单也更快
-                view.set_frame(bytes(ds.buf), w, h)
+                # 零中间副本直拷进 DIB 后即放锁，让后台解码线程与 GDI 贴图并行
+                new_size = view.upload_frame(ds.buf, w, h)
                 state["gen"], state["size"] = gen, (w, h)
+            view.paint(clear=new_size) if _DESKTOP_OK else view.paint()
             # 光标形状：跟随远端（在 Tk 宿主上设置；画面控件对鼠标透明，自己收不到 WM_SETCURSOR）
             if state.get("cursor") != ds.cursor_shape:
                 state["cursor"] = ds.cursor_shape

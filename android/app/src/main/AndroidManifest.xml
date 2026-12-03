@@ -32,7 +32,7 @@
             android:name=".SessionActivity"
             android:exported="false"
             android:screenOrientation="sensorLandscape"
-            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|keyboard|navigation"
+            android:configChanges="orientation|screenSize|keyboardHidden|screenLayout|smallestScreenSize|keyboard|navigation|uiMode"
             android:resizeableActivity="true"
             android:windowSoftInputMode="adjustResize" />
     </application>

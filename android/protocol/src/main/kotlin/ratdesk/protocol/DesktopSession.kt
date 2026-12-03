@@ -34,6 +34,8 @@ class DesktopSession(
         fun onResumed(s: DesktopSession) {}
         fun onCursor(s: DesktopSession, shape: String) {}
         fun onCursorState(s: DesktopSession, shape: String, x: Int, y: Int, visible: Boolean) {}
+        fun onGamepadStatus(s: DesktopSession, slot: Int, ok: Boolean, backend: String, msg: String) {}
+        fun onRumble(s: DesktopSession, slot: Int, largeMotor: Int, smallMotor: Int) {}
         fun onClip(s: DesktopSession, text: String) {}
         fun onEnded(s: DesktopSession, msg: String) {}
         fun onError(s: DesktopSession, err: String) {}
@@ -76,47 +78,74 @@ class DesktopSession(
         private set
     @Volatile var err: String? = null
         private set
+    @Volatile var rttMs: Double? = null
+        private set
+    @Volatile var jitterMs = 0.0
+        private set
+    @Volatile var rttFail = 0
+        private set
     private var selfClose = false
+    private val useAck: Boolean
+    private var recvSeq = 0L
+
+    // 脏区外接框（frameLock 保护）：渲染线程按需只上传变化区域到 Bitmap
+    private var dirtyValid = false
+    private var dirtyX0 = 0
+    private var dirtyY0 = 0
+    private var dirtyX1 = 0
+    private var dirtyY1 = 0
+
+    // 复用解压缓冲与原生 Inflater（避免每帧分配数 MB 数组及每块新建 JNI Inflater）
+    private var rawBuf = ByteArray(0)
+    private val inflater = Inflater()
 
     private val input: RatClient.DataConn
     private val stream: RatClient.DataConn
     private val reader: Thread
+    private val pinger: Thread
     private val json = Json { ignoreUnknownKeys = true }
 
-    // ---- 输入发送：所有上行键鼠事件经专用线程写出（主线程禁止网络 IO）----
+    // ---- 输入发送：所有上行键鼠与帧 ACK 经专用线程合并写出（主线程禁止网络 IO）----
     private sealed class OutItem {
         class AbsMove(var x: Int, var y: Int) : OutItem()
         class RelMove(var dx: Int, var dy: Int) : OutItem()
+        class PadState(
+            val id: Int, var buttons: Int, var lt: Int, var rt: Int,
+            var lx: Int, var ly: Int, var rx: Int, var ry: Int,
+        ) : OutItem()
         class Raw(val json: JsonObject) : OutItem()
     }
     private val qLock = ReentrantLock()
     private val qCond = qLock.newCondition()
     private val outQueue = ArrayDeque<OutItem>()
+    /** 待回传的最新帧序号（0 = 无），与 outQueue 同一把锁保护，合并后只发一次。 */
+    private var pendingAckSeq = 0L
     private val sender: Thread
 
     init {
-        // 把控制端屏幕宽度告诉服务端：它据此不要发超过屏幕分辨率的帧（手机上省一半解码）
-        val r = if (viewW > 0) client.call("desktop_begin", "quality" to quality, "view_w" to viewW)
-               else client.call("desktop_begin", "quality" to quality)
+        // 把控制端屏幕宽度告诉服务端，并协商 2 帧在途 ACK 流控
+        val r = if (viewW > 0) client.call("desktop_begin", "quality" to quality, "view_w" to viewW, "ack" to true)
+               else client.call("desktop_begin", "quality" to quality, "ack" to true)
         val tok = r["token"].toString().trim('"')
         if (tok.isEmpty()) throw RemoteError("desktop_begin 未返回 token")
         token = tok
         this.quality = r["quality"]?.toString()?.trim('"') ?: quality
+        useAck = r["ack"]?.toString() == "true"
         val monArr = (r["monitors"] as? kotlinx.serialization.json.JsonArray) ?: kotlinx.serialization.json.JsonArray(emptyList())
         monitors = monArr.mapNotNull { m ->
             (m as? JsonObject) ?: return@mapNotNull null
             fun i(k: String) = m[k]?.toString()?.trim('"')?.toIntOrNull() ?: 0
             Monitor(i("x"), i("y"), i("w"), i("h"), m["primary"].toString() == "true")
         }
-        input = client.openDataConn()
+        input = client.openDataConn(lowLatency = true)
         input.sendJson(buildJsonObject {
             put("token", token); put("mode", "desktop_input")
         })
-        stream = client.openDataConn()
+        stream = client.openDataConn(lowLatency = true)
         stream.sendJson(buildJsonObject {
             put("token", token); put("mode", "desktop_stream")
         })
-        // 输入发送线程：所有上行键鼠事件都经它写出（主线程禁止网络 IO）
+        // 输入发送线程：所有上行键鼠事件与帧 ACK 都经它合并写出
         sender = Thread({ senderLoop() }, "ratdesk-input").also {
             it.isDaemon = true
             it.start()
@@ -132,10 +161,15 @@ class DesktopSession(
                 }
             } finally {
                 closed = true
+                try { inflater.end() } catch (_: Exception) {}
             }
         }, "ratdesk-stream")
         reader.isDaemon = true
         reader.start()
+        pinger = Thread({ pingLoop() }, "ratdesk-ping").also {
+            it.isDaemon = true
+            it.start()
+        }
     }
 
     // ============================ 输入（上行） ============================
@@ -155,32 +189,66 @@ class DesktopSession(
         }
     }
 
+    /** 帧已消费：只保留最新确认序号，由发送线程并进下一次批量写出。 */
+    private fun enqueueAck(seq: Long) {
+        if (closed) return
+        qLock.withLock {
+            pendingAckSeq = seq
+            qCond.signalAll()
+        }
+    }
+
     private fun senderLoop() {
+        val batch = ArrayList<JsonObject>(8)
         while (!closed) {
-            val item: OutItem = qLock.withLock {
-                while (outQueue.isEmpty() && !closed) {
+            val items: List<OutItem> = qLock.withLock {
+                while (outQueue.isEmpty() && pendingAckSeq == 0L && !closed) {
                     try {
                         qCond.await()
                     } catch (_: InterruptedException) {
                         return
                     }
                 }
-                if (closed || outQueue.isEmpty()) return
-                outQueue.removeFirst()
+                if (closed) return
+                val drained = ArrayList<OutItem>(outQueue.size)
+                while (outQueue.isNotEmpty()) drained.add(outQueue.removeFirst())
+                drained
             }
-            val obj = when (item) {
-                is OutItem.AbsMove -> buildJsonObject {
-                    put("op", "mm"); put("x", item.x); put("y", item.y)
-                }
-                is OutItem.RelMove -> {
-                    if (item.dx == 0 && item.dy == 0) continue
-                    buildJsonObject {
-                        put("op", "mr"); put("dx", item.dx); put("dy", item.dy)
+            batch.clear()
+            for (item in items) {
+                when (item) {
+                    is OutItem.AbsMove -> batch.add(buildJsonObject {
+                        put("op", "mm"); put("x", item.x); put("y", item.y)
+                    })
+                    is OutItem.RelMove -> {
+                        if (item.dx == 0 && item.dy == 0) continue
+                        batch.add(buildJsonObject {
+                            put("op", "mr"); put("dx", item.dx); put("dy", item.dy)
+                        })
                     }
+                    is OutItem.PadState -> batch.add(buildJsonObject {
+                        put("op", "pad"); put("id", item.id); put("b", item.buttons)
+                        put("lt", item.lt); put("rt", item.rt)
+                        put("lx", item.lx); put("ly", item.ly)
+                        put("rx", item.rx); put("ry", item.ry)
+                    })
+                    is OutItem.Raw -> batch.add(item.json)
                 }
-                is OutItem.Raw -> item.json
             }
-            writeSocket(obj)
+            val ack = qLock.withLock {
+                val a = pendingAckSeq
+                pendingAckSeq = 0L
+                a
+            }
+            if (ack > 0L) batch.add(buildJsonObject { put("op", "ack"); put("seq", ack) })
+            if (batch.isEmpty()) continue
+            try {
+                // 一次 TLS 写入把本批事件（mm/mr + 按键 + ACK）全部发出：
+                // 省去每条消息的 TLS 记录头与 TCP 分段，轻点 = 1 个包而不是 3~6 个
+                input.sendJsonBatch(batch)
+            } catch (e: Exception) {
+                System.err.println("RatDeskIn: send FAILED: $e")
+            }
         }
     }
 
@@ -188,11 +256,34 @@ class DesktopSession(
         try {
             input.sendJson(obj)
             val op = obj["op"]?.toString()?.trim('"')
-            if (op != "mm" && op != "mr") {
+            if (op != "mm" && op != "mr" && op != "pad") {
                 System.err.println("RatDeskIn: sent: $obj")
             }
         } catch (e: Exception) {
             System.err.println("RatDeskIn: send FAILED: $obj -> $e")
+        }
+    }
+
+    /** 每秒测一次控制通道 RTT，供右上角延迟与网络质量 HUD 使用。 */
+    private fun pingLoop() {
+        var prev: Double? = null
+        while (!closed) {
+            val ms = client.pingMs()
+            if (ms != null) {
+                rttFail = 0
+                if (prev != null) {
+                    jitterMs = jitterMs * 0.6 + kotlin.math.abs(ms - prev) * 0.4
+                }
+                prev = ms
+                rttMs = ms
+            } else {
+                rttFail++
+            }
+            try {
+                Thread.sleep(1000)
+            } catch (_: InterruptedException) {
+                break
+            }
         }
     }
 
@@ -249,6 +340,38 @@ class DesktopSession(
     fun keyUp(vk: Int) = enqueue(buildJsonObject {
         put("op", "ku"); put("vk", vk)
     })
+
+    /** 接入虚拟 Xbox 360 手柄（slot: 0..3）。 */
+    fun gamepadAdd(id: Int, name: String = "") = enqueue(buildJsonObject {
+        put("op", "pad_add"); put("id", id); put("name", name)
+    })
+
+    /** 拔出虚拟 Xbox 360 手柄。 */
+    fun gamepadRemove(id: Int) = enqueue(buildJsonObject {
+        put("op", "pad_del"); put("id", id)
+    })
+
+    /**
+     * 发送 Xbox 360 手柄状态快照：
+     * - buttons: XUSB 位掩码；lt/rt: 0..255；lx/ly/rx/ry: -32768..32767（ly/ry 向上为正）。
+     * - 仅在队尾同槽位且按键位掩码未变时覆盖摇杆/扳机，防止快速连点被吞。
+     */
+    fun gamepadState(
+        id: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int
+    ) {
+        if (closed) return
+        qLock.withLock {
+            val tail = outQueue.lastOrNull()
+            if (tail is OutItem.PadState && tail.id == id && tail.buttons == buttons) {
+                tail.lt = lt; tail.rt = rt
+                tail.lx = lx; tail.ly = ly
+                tail.rx = rx; tail.ry = ry
+            } else {
+                outQueue.addLast(OutItem.PadState(id, buttons, lt, rt, lx, ly, rx, ry))
+            }
+            qCond.signalAll()
+        }
+    }
 
     fun setQuality(q: String) = enqueue(buildJsonObject {
         put("op", "quality"); put("q", q)
@@ -307,6 +430,17 @@ class DesktopSession(
                 listener?.onCursor(this, cursorShape)
             }
             "clip" -> listener?.onClip(this, s("text"))
+            "pad_status" -> {
+                val id = m["id"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val ok = m["ok"]?.toString()?.trim('"') == "true"
+                listener?.onGamepadStatus(this, id, ok, s("backend"), s("msg"))
+            }
+            "rumble" -> {
+                val id = m["id"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val lm = m["lm"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                val sm = m["sm"]?.toString()?.trim('"')?.toIntOrNull() ?: 0
+                listener?.onRumble(this, id, lm, sm)
+            }
             "paused" -> {
                 paused = Pair(s("reason").ifEmpty { "paused" }, s("msg"))
                 listener?.onPaused(this, paused!!.first, paused!!.second)
@@ -337,8 +471,9 @@ class DesktopSession(
         p += 8
         if (nch > 65536 || rawTotal > 512 shl 20) throw IllegalStateException("帧头异常")
 
-        // 收齐并解压所有块（手机端单线程解压即可：720p 全帧 ~3ms）
-        val raw = ByteArray(rawTotal)
+        // 复用解压缓冲与单个 Inflater：避免每帧分配数 MB ByteArray 及反复建/毁 JNI 对象
+        if (rawBuf.size < rawTotal) rawBuf = ByteArray(rawTotal)
+        val raw = rawBuf
         var rawOff = 0
         var wire = head.size
         repeat(nch) {
@@ -352,27 +487,34 @@ class DesktopSession(
                 System.arraycopy(blk, 8, raw, rawOff, rawLen)
                 rawOff += rawLen
             } else {
-                val inf = Inflater()
-                inf.setInput(blk, 8, compLen)
-                val n = inf.inflate(raw, rawOff, rawLen)
-                inf.end()
-                if (n != rawLen) throw IllegalStateException("解压长度不符 $n != $rawLen")
+                inflater.reset()
+                inflater.setInput(blk, 8, compLen)
+                var got = 0
+                while (got < rawLen && !inflater.finished()) {
+                    val n = inflater.inflate(raw, rawOff + got, rawLen - got)
+                    if (n == 0) {
+                        if (inflater.needsInput() || inflater.needsDictionary()) break
+                    }
+                    got += n
+                }
+                if (got != rawLen) throw IllegalStateException("解压长度不符 $got != $rawLen")
                 rawOff += rawLen
             }
         }
         if (rawOff != rawTotal) throw IllegalStateException("块总量不符 $rawOff != $rawTotal")
 
         frameLock.withLock {
-            if (pixels.size != sw * sh) {
+            val resized = pixels.size != sw * sh
+            if (resized) {
                 w = sw
                 h = sh
                 pixels = IntArray(sw * sh)
                 scale = head[6].toInt() and 0xFF
+                dirtyValid = true
+                dirtyX0 = 0; dirtyY0 = 0; dirtyX1 = sw; dirtyY1 = sh
             }
             // BGRX 字节流 → ARGB int 数组。
-            // 小端读出的 int 是 0xXXRRGGBB（byte0=B 在最低位）；ARGB 要 0xAARRGGBB，
-            // 所以只需把高 8 位换成 0xFF。用 IntBuffer 批量读，省掉逐字节的 4 次 get + 拼装。
-            val rawInts = java.nio.ByteBuffer.wrap(raw)
+            val rawInts = java.nio.ByteBuffer.wrap(raw, 0, rawTotal)
                 .order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer()
             var pos = 0                                  // 像素索引（raw 内）
             for (r in 0 until nrect) {
@@ -380,6 +522,15 @@ class DesktopSession(
                 val y = Wire.u16(head, 11 + r * 8)
                 val rw = Wire.u16(head, 13 + r * 8)
                 val rh = Wire.u16(head, 15 + r * 8)
+                if (!dirtyValid) {
+                    dirtyValid = true
+                    dirtyX0 = x; dirtyY0 = y; dirtyX1 = x + rw; dirtyY1 = y + rh
+                } else {
+                    if (x < dirtyX0) dirtyX0 = x
+                    if (y < dirtyY0) dirtyY0 = y
+                    if (x + rw > dirtyX1) dirtyX1 = x + rw
+                    if (y + rh > dirtyY1) dirtyY1 = y + rh
+                }
                 for (i in 0 until rh) {
                     var dst = (y + i) * sw + x
                     for (c in 0 until rw) {
@@ -393,12 +544,17 @@ class DesktopSession(
             bytesIn += wire
             lastDecodeMs = (System.nanoTime() - tDecStart) / 1_000_000.0
             val now = System.currentTimeMillis()
-            if (now - lastPerfLog > 2000) {
+            if (now - lastPerfLog > 5000) {
                 lastPerfLog = now
                 System.err.println(String.format(java.util.Locale.US,
-                    "RatDeskPerf: %dx%d scale=%d dec=%.1fms wire=%dKB/frame",
-                    w, h, scale, lastDecodeMs, wire / 1024))
+                    "RatDeskPerf: %dx%d scale=%d dec=%.1fms rtt=%s wire=%dKB/frame",
+                    w, h, scale, lastDecodeMs,
+                    rttMs?.let { "%.0fms".format(it) } ?: "--", wire / 1024))
             }
+        }
+        if (useAck) {
+            recvSeq++
+            enqueueAck(recvSeq)
         }
         gen.incrementAndGet()
         listener?.onFrame(this)
@@ -419,6 +575,28 @@ class DesktopSession(
     /** 在帧锁内执行一段读取像素的代码（渲染线程拷贝 Bitmap 时用，避免撕裂帧）。 */
     fun <T> withFrameLock(block: () -> T): T = frameLock.withLock { block() }
 
+    /** 在帧锁内读取自上次渲染以来的脏区（或整帧），并清零脏区标记。 */
+    fun consumeDirtyPixels(
+        forceFull: Boolean,
+        block: (pixels: IntArray, w: Int, h: Int, x0: Int, y0: Int, rw: Int, rh: Int) -> Unit,
+    ) {
+        frameLock.withLock {
+            if (w <= 0 || h <= 0 || pixels.size < w * h) return
+            if (forceFull) {
+                dirtyValid = false
+                block(pixels, w, h, 0, 0, w, h)
+                return
+            }
+            if (!dirtyValid) return
+            val x0 = dirtyX0.coerceIn(0, w - 1)
+            val y0 = dirtyY0.coerceIn(0, h - 1)
+            val x1 = dirtyX1.coerceIn(x0 + 1, w)
+            val y1 = dirtyY1.coerceIn(y0 + 1, h)
+            dirtyValid = false
+            block(pixels, w, h, x0, y0, x1 - x0, y1 - y0)
+        }
+    }
+
     class Snapshot(val pixels: IntArray, val w: Int, val h: Int, val scale: Int, val gen: Int)
 
     fun close() {
@@ -429,6 +607,7 @@ class DesktopSession(
         closed = true
         qLock.withLock { qCond.signalAll() }
         sender.interrupt()
+        pinger.interrupt()
         try { stream.close() } catch (_: Exception) {}
         try { input.close() } catch (_: Exception) {}
     }

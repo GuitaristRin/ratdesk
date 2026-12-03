@@ -28,8 +28,8 @@ import androidx.appcompat.app.AppCompatActivity
 import ratdesk.protocol.DesktopSession
 import ratdesk.protocol.RatClient
 
-/** 会话页：连接 → 远程画面 + 工具栏 + 快捷键面板 + 外接键鼠/指针捕获。 */
-class SessionActivity : AppCompatActivity(), DeskView.Sink {
+/** 会话页：连接 → 远程画面 + 工具栏 + 快捷键面板 + 外接键鼠/指针捕获/Xbox 手柄。 */
+class SessionActivity : AppCompatActivity(), DeskView.Sink, GamepadHandler.Sink {
 
     private var client: RatClient? = null
     private var ds: DesktopSession? = null
@@ -45,9 +45,10 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     private var t0 = 0L
     private var lastFps = 0.0
 
-    // ---- 悬浮工具栏 / 鼠标模式按键 / 外设状态 ----
+    // ---- 悬浮工具栏 / 鼠标模式按键 / 外设状态 / 右上角网络质量 HUD ----
     private lateinit var toolbar: LinearLayout
     private lateinit var mouseBar: LinearLayout
+    private lateinit var netHud: NetHudView
     private lateinit var leftBtn: Button
     private lateinit var wheelBtn: Button
     private var captureBtn: Button? = null
@@ -59,13 +60,20 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     private var inputManager: InputManager? = null
     private var extMouseCount = 0
     private var extKeyboardCount = 0
+    private val gamepadHandler = GamepadHandler(this)
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) {
             val prevM = extMouseCount
             val prevK = extKeyboardCount
-            refreshPeripherals()
-            if (extMouseCount > prevM) {
+            val gpDiff = refreshPeripherals()
+            if (gpDiff != null && gpDiff.addedNames.isNotEmpty()) {
+                Toast.makeText(
+                    this@SessionActivity,
+                    "已接入游戏手柄：${gpDiff.addedNames.joinToString(" / ")}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            } else if (extMouseCount > prevM) {
                 Toast.makeText(
                     this@SessionActivity,
                     "已连接外接鼠标（支持悬停/右键/滚轮，点「锁鼠」可开启相对模式）",
@@ -79,7 +87,10 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
         override fun onInputDeviceRemoved(deviceId: Int) {
             val prevM = extMouseCount
-            refreshPeripherals()
+            val gpDiff = refreshPeripherals()
+            if (gpDiff != null && gpDiff.removedCount > 0) {
+                Toast.makeText(this@SessionActivity, "游戏手柄已断开", Toast.LENGTH_SHORT).show()
+            }
             if (extMouseCount == 0 && prevM > 0 && deskView.pointerCaptured) {
                 deskView.setPointerCaptureEnabled(false)
             }
@@ -211,6 +222,16 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP))
         toolbar = bar
 
+        // ---- 右上角实时延迟与网络质量 HUD（点击穿透，自适应尺寸，避让工具栏） ----
+        val hudMargin = dp(8)
+        netHud = NetHudView(this)
+        root.addView(netHud, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END).apply {
+            setMargins(0, hudMargin, hudMargin, 0)
+        })
+        bar.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ -> syncHudOffset() }
+
         // ---- 鼠标模式悬浮键（屏幕右侧竖排，半透明；外接鼠标活跃或锁鼠时自动隐藏） ----
         mouseBar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -291,7 +312,9 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         setContentView(root)
         deskView.requestFocus()
         applyImmersive()
+        syncHudOffset()
         scheduleToolbarHide()
+        mainHandler.postDelayed(hudTick, 500)
 
         // 监听 USB-OTG / 蓝牙键鼠热插拔
         inputManager = getSystemService(INPUT_SERVICE) as? InputManager
@@ -309,25 +332,33 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     // ============================ 外设检测 ============================
 
-    private fun refreshPeripherals() {
-        val im = inputManager ?: return
+    private fun refreshPeripherals(): GamepadHandler.SyncDiff? {
+        val im = inputManager ?: return null
         var mice = 0
         var kbs = 0
         for (id in im.inputDeviceIds) {
             val dev = im.getInputDevice(id) ?: continue
             if (dev.isVirtual) continue
             val src = dev.sources
-            if ((src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE) mice++
+            val isMouse = (src and InputDevice.SOURCE_MOUSE) == InputDevice.SOURCE_MOUSE ||
+                ((src and InputDevice.SOURCE_TOUCHPAD) == InputDevice.SOURCE_TOUCHPAD &&
+                    (src and InputDevice.SOURCE_TOUCHSCREEN) != InputDevice.SOURCE_TOUCHSCREEN &&
+                    !GamepadHandler.isGamepadDevice(dev))
+            if (isMouse) mice++
             if (dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC) kbs++
         }
         extMouseCount = mice
         extKeyboardCount = kbs
+        return gamepadHandler.syncDevices(im)
     }
 
     private fun peripheralBadge(): String {
-        val parts = ArrayList<String>(2)
+        val parts = ArrayList<String>(3)
         if (extMouseCount > 0) parts.add("鼠")
         if (extKeyboardCount > 0) parts.add("键")
+        val pads = gamepadHandler.connectedCount
+        if (pads == 1) parts.add("手柄")
+        else if (pads > 1) parts.add("手柄×$pads")
         val devTag = if (parts.isEmpty()) "" else " [外设:${parts.joinToString("+")}]"
         val capTag = if (deskView.pointerCaptured) " [锁鼠]" else ""
         return devTag + capTag
@@ -377,12 +408,9 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                             firstFrameAt = System.currentTimeMillis()
                             runOnUiThread { hideOverlay() }
                         }
+                        // 像素直接交给渲染线程，不经过 UI 线程（30fps 下每秒 30 个 UI 任务没意义，
+                        // 还会和读线程抢 frameLock）。HUD 和状态栏由 hudTick 定时刷新。
                         deskView.setSnapshot(s.snapshot(), s)
-                        val now = System.currentTimeMillis()
-                        if (now - lastStatusAt > 1000) {
-                            lastStatusAt = now
-                            runOnUiThread { updateStatus() }
-                        }
                     }
 
                     override fun onCursor(s: DesktopSession, shape: String) {
@@ -393,6 +421,24 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                         s: DesktopSession, shape: String, x: Int, y: Int, visible: Boolean
                     ) {
                         deskView.updateRemoteCursor(x, y, visible)
+                    }
+
+                    override fun onGamepadStatus(
+                        s: DesktopSession, slot: Int, ok: Boolean, backend: String, msg: String
+                    ) {
+                        runOnUiThread {
+                            val text = if (ok) msg else "手柄未映射：$msg"
+                            Toast.makeText(
+                                this@SessionActivity, text,
+                                if (ok) Toast.LENGTH_SHORT else Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+
+                    override fun onRumble(
+                        s: DesktopSession, slot: Int, largeMotor: Int, smallMotor: Int
+                    ) {
+                        gamepadHandler.applyRumble(slot, largeMotor, smallMotor)
                     }
 
                     override fun onPaused(s: DesktopSession, reason: String, msg: String) {
@@ -431,6 +477,8 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
                 runOnUiThread {
                     deskView.session = session
                     deskView.zoomReset()
+                    refreshPeripherals()
+                    gamepadHandler.announceAll()
                     statusText.text = "已连接 ${c.peerUser}@${c.peerHost}${peripheralBadge()}"
                     t0 = System.currentTimeMillis()
                     firstFrameAt = 0L
@@ -566,6 +614,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
             pressedPhysicalKeys.clear()
         }
         releaseSticky()
+        gamepadHandler.resetAll()
         if (::deskView.isInitialized) deskView.releaseAllMouseButtons()
         if (leftLocked) {
             leftLocked = false
@@ -597,6 +646,22 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     override fun onWheelH(d: Int) {
         ds?.wheelH(d)
+    }
+
+    // ============================ GamepadHandler.Sink ============================
+
+    override fun onGamepadAdd(slot: Int, name: String) {
+        ds?.gamepadAdd(slot, name)
+    }
+
+    override fun onGamepadRemove(slot: Int) {
+        ds?.gamepadRemove(slot)
+    }
+
+    override fun onGamepadState(
+        slot: Int, buttons: Int, lt: Int, rt: Int, lx: Int, ly: Int, rx: Int, ry: Int
+    ) {
+        ds?.gamepadState(slot, buttons, lt, rt, lx, ly, rx, ry)
     }
 
     // ============================ 快捷键面板 ============================
@@ -754,14 +819,29 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
     /** 用户有操作 → 工具栏显示并续命 3 秒。 */
     private fun pokeToolbar() {
         toolbar.visibility = View.VISIBLE
+        syncHudOffset()
         scheduleToolbarHide()
     }
 
     private fun scheduleToolbarHide() {
         toolbarHideRun?.let { toolbar.removeCallbacks(it) }
-        val r = Runnable { if (keysPanel.visibility != View.VISIBLE) toolbar.visibility = View.GONE }
+        val r = Runnable {
+            if (keysPanel.visibility != View.VISIBLE) {
+                toolbar.visibility = View.GONE
+                syncHudOffset()
+            }
+        }
         toolbarHideRun = r
         toolbar.postDelayed(r, 3000)
+    }
+
+    /** 工具栏展开时 HUD 顺势下移避开"断开"键；工具栏收起后回到右上角。 */
+    private fun syncHudOffset() {
+        if (!::netHud.isInitialized || !::toolbar.isInitialized) return
+        val ty = if (toolbar.visibility == View.VISIBLE && toolbar.height > 0) {
+            toolbar.height.toFloat()
+        } else 0f
+        netHud.translationY = ty
     }
 
     /** 手指从屏幕顶部下滑 / 点顶部边缘 → 唤出工具栏（外接鼠标点击浏览器标签栏不误触，改由顶边悬停唤出）。 */
@@ -843,10 +923,23 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         return !dev.isVirtual && dev.keyboardType == InputDevice.KEYBOARD_TYPE_ALPHABETIC
     }
 
-    /** 物理键盘（蓝牙 / USB-OTG）+ 鼠标侧键（X1/X2）直通。 */
+    /** 拦截手柄模拟摇杆/扳机/HAT 轴事件（Activity 级别派发，不受焦点影响）。 */
+    override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+        if (ds != null && gamepadHandler.onGenericMotionEvent(ev)) {
+            return true
+        }
+        return super.dispatchGenericMotionEvent(ev)
+    }
+
+    /** 物理键盘（蓝牙 / USB-OTG）+ Xbox 游戏手柄按键 + 鼠标侧键（X1/X2）直通。 */
     override fun dispatchKeyEvent(ev: KeyEvent): Boolean {
         val s = ds
         if (s != null) {
+            // 0) Xbox / 游戏手柄按键优先处理（含 View=KEYCODE_BACK 与十字键，防误退会话/抢焦点）
+            if (gamepadHandler.onKeyEvent(ev)) {
+                return true
+            }
+
             // 1) 外接鼠标产生的 KEYCODE_BACK / KEYCODE_FORWARD：
             //    Android 在非锁鼠下常把鼠标后退侧键转成 KEYCODE_BACK、前进侧键转成 KEYCODE_FORWARD；
             //    部分 ROM 右键也会附带合成 KEYCODE_BACK，用 lastRightClickAt 去重屏蔽。
@@ -909,19 +1002,39 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
         return super.dispatchKeyEvent(ev)
     }
 
+    private val hudTick = object : Runnable {
+        override fun run() {
+            if (isFinishing || userQuit) return
+            updateStatus()
+            mainHandler.postDelayed(this, 800)
+        }
+    }
+
     private fun updateStatus(force: Boolean = false) {
-        val s = ds ?: return
+        val s = ds
+        if (s == null) {
+            if (force && ::netHud.isInitialized) {
+                netHud.update(null, 0.0, if (connecting) 0 else 2, 0, false)
+            }
+            return
+        }
         val now = System.currentTimeMillis()
-        if (now - t0 >= 1000) {
-            val dt = (now - t0) / 1000.0
-            lastFps = (s.frames - framesAtT) / dt
+        val dt = (now - t0) / 1000.0
+        if (dt >= 0.8 || force) {
+            if (t0 > 0L && dt > 0.05) lastFps = (s.frames - framesAtT) / dt
             framesAtT = s.frames
             t0 = now
         } else if (!force) {
             return
         }
-        statusText.text = "${s.w * s.scale}x${s.h * s.scale}  %.1f帧/s%s%s".format(
+        if (::netHud.isInitialized) {
+            netHud.update(s.rttMs, s.jitterMs, s.rttFail, lastFps.toInt().coerceAtLeast(0),
+                s.paused != null)
+        }
+        val rttStr = s.rttMs?.let { "${it.toInt().coerceAtLeast(1)}ms" } ?: "--"
+        statusText.text = "${s.w * s.scale}x${s.h * s.scale}  %.1f帧/s  RTT %s%s%s".format(
             lastFps,
+            rttStr,
             if (s.paused != null) " 已暂停" else "",
             peripheralBadge()
         )
@@ -954,6 +1067,7 @@ class SessionActivity : AppCompatActivity(), DeskView.Sink {
 
     override fun onDestroy() {
         try { inputManager?.unregisterInputDeviceListener(inputDeviceListener) } catch (_: Exception) {}
+        mainHandler.removeCallbacksAndMessages(null)
         try { ds?.close() } catch (_: Exception) {}
         try { client?.close() } catch (_: Exception) {}
         super.onDestroy()
