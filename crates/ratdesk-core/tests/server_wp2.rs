@@ -64,10 +64,14 @@ impl Clock for FakeClock {
     }
 }
 
+/// `TestSystem` 收到的 `exec` 调用：`(命令, 超时)`。按命令查找，并行跑的测试互不干扰。
+static EXEC_CALLS: Mutex<Vec<(String, Duration)>> = Mutex::new(Vec::new());
+
 struct TestSystem;
 
 impl System for TestSystem {
-    fn exec(&self, _cmd: &str, _cwd: &Path, _timeout: Duration) -> PResult<ExecOutput> {
+    fn exec(&self, cmd: &str, _cwd: &Path, timeout: Duration) -> PResult<ExecOutput> {
+        lock(&EXEC_CALLS).push((cmd.to_owned(), timeout));
         Ok(ExecOutput {
             code: 0,
             elapsed: Duration::ZERO,
@@ -281,11 +285,14 @@ impl Fs for MemFs {
             .filter(|(path, _)| path.parent() == Some(dir.as_path()))
         {
             // 真实实现在 Windows 上把指向目录的链接（junction）也列成目录；类 Unix 上链接就是链接。
-            #[cfg(windows)]
-            let is_dir = matches!(follow(&state, target, true, 0),
-                Ok(real) if state.entries.get(&real).is_some_and(|entry| entry.dir));
-            #[cfg(not(windows))]
-            let is_dir = false;
+            let is_dir = if cfg!(windows) {
+                matches!(
+                    follow(&state, target, true, 0),
+                    Ok(real) if state.entries.get(&real).is_some_and(|entry| entry.dir)
+                )
+            } else {
+                false
+            };
             out.push((
                 name_of(path),
                 Meta {
@@ -1378,5 +1385,203 @@ fn directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links() {
             _ => {}
         }
     }
+    c.bye();
+}
+
+#[test]
+fn del_under_root_removes_the_link_itself() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.dir(root.join("data"));
+    fs.file(root.join("data/f.txt"), b"keep".to_vec());
+    let outside = base().join("outside");
+    fs.dir(&outside);
+    fs.file(outside.join("secret.txt"), b"top secret".to_vec());
+    fs.link(root.join("dirlink"), root.join("data"));
+    fs.link(root.join("filelink"), root.join("data/f.txt"));
+    fs.link(root.join("escape"), &outside);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 设了 --root 时删的也是链接本身。完整解析得到的是目标目录的真实路径，拿它去删就会把目标删光。
+    for link in ["dirlink", "filelink"] {
+        let response = c.call("del", json!({"path": link}));
+        assert_eq!(response["ok"], true, "{response:?}");
+        assert!(
+            fs.symlink_metadata(&root.join(link)).is_err(),
+            "{link} 还在"
+        );
+    }
+    assert!(
+        fs.entry(&root.join("data/f.txt")).is_some(),
+        "链接的目标被删了"
+    );
+
+    // 指向 root 外的链接照样拒绝，目标不动。
+    let escaped = c.call("del", json!({"path": "escape"}));
+    assert_eq!(escaped["ok"], false, "{escaped:?}");
+    assert!(escaped["error"].as_str().unwrap().contains("超出"));
+    assert!(fs.entry(&outside.join("secret.txt")).is_some());
+    assert!(fs.symlink_metadata(&root.join("escape")).is_ok());
+
+    // 经目录链接删里面的文件：删的是真实目录里的那个文件，链接本身留着。
+    fs.dir(root.join("real"));
+    fs.file(root.join("real/g.txt"), b"gone".to_vec());
+    fs.link(root.join("realdir"), root.join("real"));
+    assert_eq!(c.call("del", json!({"path": "realdir/g.txt"}))["ok"], true);
+    assert!(fs.entry(&root.join("real/g.txt")).is_none());
+    assert!(fs.symlink_metadata(&root.join("realdir")).is_ok());
+    c.bye();
+}
+
+#[test]
+fn operations_that_need_a_path_do_not_guess_one() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.file(root.join("keep.txt"), b"keep".to_vec());
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 参考实现写的是 a["path"]：缺键回错误。猜成当前目录的话，del 会把整个会话目录删掉。
+    let ops = [
+        "del",
+        "stat",
+        "mkdir",
+        "mkdirs",
+        "put_file",
+        "put_end",
+        "get_begin",
+        "put_batch",
+        "get_file",
+    ];
+    for op in ops {
+        for args in [json!({}), json!({"path": null}), json!({"path": 7})] {
+            let response = c.call(op, args.clone());
+            assert_eq!(response["ok"], false, "{op} {args:?}");
+            assert_eq!(response["error"], "缺少参数: path", "{op} {args:?}");
+        }
+    }
+    assert!(fs.entry(&root.join("keep.txt")).is_some());
+    assert!(fs.entry(&root).is_some_and(|entry| entry.dir));
+    c.bye();
+}
+
+#[test]
+fn root_may_not_exist_yet() {
+    let fs = Arc::new(MemFs::new());
+    fs.dir(base());
+    // 注意：没有建 root。全新部署时 --root 指向的目录可能还没建，参考实现允许之后按需创建。
+    let root = base().join("fresh-root");
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let made = c.call("mkdir", json!({"path": "x"}));
+    assert_eq!(made["ok"], true, "{made:?}");
+    assert!(fs.entry(&root.join("x")).is_some_and(|entry| entry.dir));
+    // root 还不存在，root 外的路径也照样拦。
+    let outside = c.call("mkdir", json!({"path": ".."}));
+    assert_eq!(outside["ok"], false, "{outside:?}");
+    c.bye();
+}
+
+#[test]
+fn put_end_does_not_mistake_a_huge_size_for_a_missing_file() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.file(
+        root.join("a.bin.lpart"),
+        br#"{"size":1,"nstreams":1,"done":[]}"#.to_vec(),
+    );
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 文件不存在时 size 是 -1；2^64-1 转成 i64 也是 -1，不能因此当成「大小一致」去删断点文件。
+    let end = c.call("put_end", json!({"path": "a.bin", "size": u64::MAX}));
+    assert_eq!(end["ok"], true);
+    assert_eq!(end["size"], -1);
+    assert_eq!(end["expect"], u64::MAX);
+    assert!(fs.entry(&root.join("a.bin.lpart")).is_some());
+    c.bye();
+}
+
+#[test]
+fn too_many_small_files_are_rejected_even_with_only() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    for index in 0..=20_000 {
+        fs.file(root.join(format!("f{index}")), b"x".to_vec());
+    }
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 先查上限、再按 only 过滤，顺序同参考实现。
+    let response = c.call("get_begin", json!({"path": ".", "only": ["f0"]}));
+    assert_eq!(response["ok"], false, "{response:?}");
+    assert!(response["error"].as_str().unwrap().contains("小文件过多"));
+    c.bye();
+}
+
+#[test]
+fn missing_paths_are_reported_the_way_the_reference_does() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 参考实现在 stat、get_begin 里先判存在性，文案是「不存在: <路径>」。
+    let expected = format!("不存在: {}", root.join("nope").display());
+    assert_eq!(c.call("stat", json!({"path": "nope"}))["error"], expected);
+    assert_eq!(
+        c.call("get_begin", json!({"path": "nope"}))["error"],
+        expected
+    );
+    c.bye();
+}
+
+#[test]
+fn zero_means_the_default_for_timeout_and_speed_size() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 参考实现写的是 int(a.get(k) or 默认值)：显式的 0 也按默认值处理，不是「立刻超时」「测 0 字节」。
+    assert_eq!(
+        c.call("exec", json!({"cmd": "zero-timeout", "timeout": 0}))["ok"],
+        true
+    );
+    assert_eq!(
+        c.call("exec", json!({"cmd": "explicit-timeout", "timeout": 7}))["ok"],
+        true
+    );
+    {
+        let calls = lock(&EXEC_CALLS);
+        let timeout_of = |cmd: &str| {
+            calls
+                .iter()
+                .rev()
+                .find(|(found, _)| found == cmd)
+                .map(|(_, timeout)| *timeout)
+        };
+        assert_eq!(timeout_of("zero-timeout"), Some(Duration::from_secs(3600)));
+        assert_eq!(timeout_of("explicit-timeout"), Some(Duration::from_secs(7)));
+    }
+    assert_eq!(
+        c.call("speed_begin", json!({"mb": 0}))["size"],
+        256 * 1024 * 1024
+    );
     c.bye();
 }

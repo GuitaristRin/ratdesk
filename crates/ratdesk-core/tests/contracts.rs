@@ -53,13 +53,15 @@ fn lockout_after_eight_failures() {
 #[test]
 fn tokens_renew_on_use_and_expire() {
     let t = Tokens::default();
-    let tok = t.issue(
-        TokenRec::Speed {
-            size: 1,
-            down: true,
-        },
-        Duration::ZERO,
-    );
+    let tok = t
+        .issue(
+            TokenRec::Speed {
+                size: 1,
+                down: true,
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
     assert_eq!(tok.len(), 64, "32 字节随机数的 hex");
     let half = TOKEN_TTL / 2;
     assert!(t.get(&tok, half).is_some());

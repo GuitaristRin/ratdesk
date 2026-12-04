@@ -33,8 +33,10 @@ Rust 被控端的文件操作要对齐参考实现 `pc/ratdesk.py`。PR 初版�
    以后给遍历加功能，不要对带 `is_link` 的项调用 `walk`。
 
 4. **`del` 只删链接本身。** 存在性用 `metadata` 判断，所以悬空链接回「不存在」；真正删除时 `remove_all` 遇到链接只删链接。**这是有意偏离参考实现**：参考实现先把路径解析到目标再删，删掉的是目标；目标是目录时连内容一起递归删——删一个 junction 会把目标目录删光。
+   设了 `--root` 时也一样：`op_del` 先做一次完整解析过越界检查，再用 `resolve_without_following_last` 取「父目录解析到真实位置 + 最后一段原样保留」的路径去删。只做前者的话，完整解析会把目录链接换成目标目录，删掉的就是目标的内容——这是 PR 第二轮的 P1-1。给 `del` 加新逻辑时，**越界检查走完整解析，删除走不跟随最后一段的解析**，两步都不能省。
 
-5. **`--root` 守卫把链接跟到底。** `session.rs` 的解析顺序是：先做词法规范化（消解 `.` 和 `..`，去掉 Windows 的 `\\?\` 前缀），再逐级解析链接。`canonicalize` 失败时解析父目录，最后一段如果是链接就用 `read_link` 取目标继续解析；超过 32 层报「符号链接层数过多」，不放行。没设 `--root` 时也做词法规范化。
+5. **`--root` 守卫把链接跟到底，root 本身可以还不存在。** `session.rs` 的解析顺序是：先做词法规范化（消解 `.` 和 `..`，去掉 Windows 的 `\\?\` 前缀），再逐级解析链接。`canonicalize` 失败时解析父目录，最后一段如果是链接就用 `read_link` 取目标继续解析；超过 32 层报「符号链接层数过多」，不放行。没设 `--root` 时也做词法规范化。
+   词法规范化按**路径组件**做（`dots_resolved`），不要依赖 `std::path::absolute`：它只在 Windows 上消解 `..`，POSIX 上原样保留，`cd ..` 之后 `cwd` 会越拼越长（PR 第二轮的 P2）。root 和候选项都用 `canonicalize_lenient` 解析：root 指向一个还没建的目录时照样是 root，一边带 `\\?\` 前缀、一边不带会让所有路径都被误判越界（Windows 上全新部署即触发）。
 
 6. **以上偏离写进 spec。** 目录链接不进去、`ls` 里目录符号链接在 Windows 上显示为目录、`del` 只删链接，这三项登记在 `spec/protocol.md` 的 §0.2。再增加偏离时先改 spec。
 
@@ -72,8 +74,9 @@ Rust 被控端的文件操作要对齐参考实现 `pc/ratdesk.py`。PR 初版�
 
 ## 验证
 
-- `cargo test -p ratdesk-core --test server_wp2`：`root_escape_rejects_parent_and_symlink`、`dangling_link_cannot_redirect_writes_outside_root`、`directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links`、`del_removes_the_link_itself_and_treats_dangling_as_missing`、`cd_without_root_is_normalized`。
-- `cargo test -p ratdesk-platform --test realfs`：在真实临时目录里建 junction，验证跟随与不跟随、目录清单、删除和悬空链接。
+- `cargo test -p ratdesk-core --test server_wp2`：`root_escape_rejects_parent_and_symlink`、`dangling_link_cannot_redirect_writes_outside_root`、`directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links`、`del_removes_the_link_itself_and_treats_dangling_as_missing`、`del_under_root_removes_the_link_itself`、`root_may_not_exist_yet`、`cd_without_root_is_normalized`。
+- `cargo test -p ratdesk-core --lib`：`dots_are_resolved_on_every_platform`（词法规范化不依赖平台）。
+- `cargo test -p ratdesk-platform --test realfs`：在真实临时目录里建 junction，验证跟随与不跟随、目录清单、删除、悬空链接和 `root_that_does_not_exist_yet_is_still_a_root`。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`
 - 与参考实现的互操作结果见 `docs/STATE_2026-12-04.md`。
 

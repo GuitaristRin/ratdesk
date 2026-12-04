@@ -11,7 +11,7 @@ use ratdesk_proto::ranges::{auto_streams, split_ranges};
 use serde_json::{Map, Value, json};
 
 use crate::desktop::{DesktopShared, DesktopState, quality};
-use crate::fs::Fs;
+use crate::fs::{Fs, Meta};
 use crate::platform::PlatformError;
 use crate::resume::{Sidecar, sidecar_path};
 use crate::server::ServerCtx;
@@ -129,8 +129,8 @@ fn op_cd(ctx: &ServerCtx, sess: &mut Session, args: &Map<String, Value>) -> OpRe
 }
 
 fn op_stat(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
-    let meta = ctx.fs.metadata(&path)?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
+    let meta = ctx.fs.metadata(&path).map_err(|e| missing_as(&path, e))?;
     let mut out = ok();
     out.insert("isdir".into(), meta.is_dir.into());
     out.insert("size".into(), meta.len.into());
@@ -139,13 +139,13 @@ fn op_stat(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResu
 }
 
 fn op_mkdir(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
     ctx.fs.create_dir_all(&path)?;
     Ok(ok())
 }
 
 fn op_mkdirs(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let base = resolve(ctx, sess, &arg_str(args, "path", "."))?;
+    let base = resolve(ctx, sess, &arg_required(args, "path")?)?;
     if let Some(dirs) = args.get("dirs").and_then(Value::as_array) {
         for rel in dirs.iter().filter_map(Value::as_str) {
             let path = safe_join(ctx.fs.as_ref(), &base, rel, sess.root.as_deref())?;
@@ -156,7 +156,12 @@ fn op_mkdirs(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpRe
 }
 
 fn op_del(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let raw = arg_required(args, "path")?;
+    // 越界检查按完整解析做：最后一段是指向 root 外的链接（包括悬空链接）时照样拒绝。
+    resolve(ctx, sess, &raw)?;
+    // 删的是路径本身，不是它指向的目标：父目录解析到真实位置，最后一段原样保留。
+    // 设了 --root 时完整解析会把目录链接换成目标目录，拿它去删，删掉的就是目标目录的内容。
+    let path = resolve_without_following_last(ctx, sess, &raw)?;
     // 存在性按跟随链接判断：悬空链接算不存在（与参考实现的 os.path.exists 一致）。
     if ctx.fs.metadata(&path).is_err() {
         return Err(OpError::Msg(format!("不存在: {}", path.display())));
@@ -166,8 +171,29 @@ fn op_del(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResul
     Ok(ok())
 }
 
+/// 解析 `raw`，但最后一段不跟随链接：父目录走完整的 [`Session::resolve`]，再拼上文件名。
+/// 最后一段不是普通名字（`.`、`..`、根目录）时等同于 [`Session::resolve`]。
+fn resolve_without_following_last(
+    ctx: &ServerCtx,
+    sess: &Session,
+    raw: &str,
+) -> Result<PathBuf, OpError> {
+    let raw_path = Path::new(raw);
+    match (raw_path.parent(), raw_path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                "."
+            } else {
+                &parent.to_string_lossy()
+            };
+            Ok(resolve(ctx, sess, parent)?.join(name))
+        }
+        _ => resolve(ctx, sess, raw),
+    }
+}
+
 fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
     let size = arg_u64(args, "size", 0);
     // 参考实现会先建父目录（py:760-762）：上传到还不存在的目录不应失败。
     if let Some(parent) = path.parent() {
@@ -208,7 +234,7 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
             settle: PutSettle::with_done(done.clone()),
         },
         ctx.clock.now(),
-    );
+    )?;
     let mut out = ok();
     out.insert("token".into(), token.into());
     out.insert("ranges".into(), to_value(&ranges));
@@ -227,7 +253,7 @@ fn read_sidecar(ctx: &ServerCtx, sidecar: &Path, path: &Path, size: u64) -> Opti
 }
 
 fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
     let expect = arg_u64(args, "size", 0);
     let token = arg_str(args, "token", "");
     let rec = if token.is_empty() {
@@ -239,12 +265,9 @@ fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpR
     if let Some(TokenRec::Put { ranges, settle, .. }) = rec.as_deref() {
         settle.wait_settled(ranges);
     }
-    let actual = ctx
-        .fs
-        .metadata(&path)
-        .map(|meta| meta.len as i64)
-        .unwrap_or(-1);
-    if actual == expect as i64 {
+    // 按无符号的原始值比对：转成 i64 会把 2^64-1 截成 -1，和「文件不存在」的 -1 相等。
+    let actual = ctx.fs.metadata(&path).map(|meta| meta.len).ok();
+    if actual == Some(expect) {
         let sidecar = sidecar_path(&path);
         if ctx.fs.symlink_metadata(&sidecar).is_ok()
             && let Err(error) = ctx.fs.remove_all(&sidecar)
@@ -253,14 +276,18 @@ fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpR
         }
     }
     let mut out = ok();
-    out.insert("size".into(), actual.into());
+    // 文件不存在时回 -1，同参考实现。
+    out.insert(
+        "size".into(),
+        actual.map_or_else(|| Value::from(-1), Value::from),
+    );
     out.insert("expect".into(), expect.into());
     Ok(out)
 }
 
 fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
-    let meta = ctx.fs.metadata(&path)?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
+    let meta = ctx.fs.metadata(&path).map_err(|e| missing_as(&path, e))?;
     if !meta.is_dir {
         let mut out = ok();
         out.insert("kind".into(), "file".into());
@@ -283,14 +310,15 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
         &mut total,
     );
 
+    // 先查上限、再按 `only` 过滤，顺序同参考实现：小文件过多的目录不会因为带了 `only` 就放过。
+    if batch.len() > BATCH_LIMIT {
+        return Err(OpError::Msg("小文件过多 (>20000)，请分批传输".into()));
+    }
     if let Some(only) = args.get("only").and_then(Value::as_array) {
         let only: HashSet<&str> = only.iter().filter_map(Value::as_str).collect();
         batch.retain(|(rel, _)| only.contains(rel.as_str()));
         big.clear();
         total = batch.iter().map(|(_, size)| *size).sum();
-    }
-    if batch.len() > BATCH_LIMIT {
-        return Err(OpError::Msg("小文件过多 (>20000)，请分批传输".into()));
     }
 
     let files = batch.clone();
@@ -301,7 +329,7 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
             files,
         },
         ctx.clock.now(),
-    );
+    )?;
     let batch_json: Vec<Value> = batch
         .iter()
         .map(|(rel, size)| json!({"rel": rel, "size": size}))
@@ -322,7 +350,7 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
 }
 
 fn op_put_batch(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
     ctx.fs.create_dir_all(&path)?;
     let token = ctx.tokens.issue(
         TokenRec::BatchPut {
@@ -331,7 +359,7 @@ fn op_put_batch(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
             stats: Mutex::new(BatchStats::default()),
         },
         ctx.clock.now(),
-    );
+    )?;
     let mut out = ok();
     out.insert("token".into(), token.into());
     Ok(out)
@@ -356,7 +384,7 @@ fn op_put_batch_end(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
 }
 
 fn op_get_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
-    let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
+    let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
     let meta = ctx.fs.metadata(&path).map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             OpError::Msg(format!("不是文件: {}", path.display()))
@@ -375,7 +403,7 @@ fn op_get_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         requested
     };
     let ranges = split_ranges(meta.len, nstreams);
-    let token = ctx.tokens.issue(TokenRec::Get { path }, ctx.clock.now());
+    let token = ctx.tokens.issue(TokenRec::Get { path }, ctx.clock.now())?;
     let mut out = ok();
     out.insert("size".into(), meta.len.into());
     out.insert("token".into(), token.into());
@@ -385,7 +413,7 @@ fn op_get_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
 
 fn op_exec(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let cmd = arg_str(args, "cmd", "");
-    let timeout = arg_u64(args, "timeout", 3600).min(86400);
+    let timeout = arg_u64_or_default(args, "timeout", 3600).min(86400);
     let output = ctx
         .platform
         .system
@@ -477,7 +505,9 @@ fn op_desktop_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
         state: Mutex::new(state),
         wake: Condvar::new(),
     });
-    let token = ctx.tokens.issue(TokenRec::Desktop(shared), ctx.clock.now());
+    let token = ctx
+        .tokens
+        .issue(TokenRec::Desktop(shared), ctx.clock.now())?;
     let mut out = ok();
     out.insert("token".into(), token.into());
     out.insert("quality".into(), to_value(&quality));
@@ -511,12 +541,12 @@ fn op_info(ctx: &ServerCtx, sess: &Session) -> Map<String, Value> {
 }
 
 fn op_speed_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
-    let mb = arg_u64(args, "mb", 256).min(8192);
+    let mb = arg_u64_or_default(args, "mb", 256).min(8192);
     let size = mb * 1024 * 1024;
     let down = arg_str(args, "dir", "down") != "up";
     let token = ctx
         .tokens
-        .issue(TokenRec::Speed { size, down }, ctx.clock.now());
+        .issue(TokenRec::Speed { size, down }, ctx.clock.now())?;
     let mut out = ok();
     out.insert("token".into(), token.into());
     out.insert("size".into(), size.into());
@@ -537,13 +567,23 @@ fn walk(
     big: &mut Vec<(String, u64)>,
     total: &mut u64,
 ) {
-    let entries = match fs.read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return,
+    // 用显式的栈逐层推进，不用递归：目录树再深也不会把连接线程的栈压爆。
+    // 遇到子目录先把它压进栈，下一轮先处理它，访问顺序和递归版、`os.walk` 一样是深度优先。
+    // Note: 深目录为什么必须用显式栈，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-connection-threads-never-die.md
+    let Some(entries) = fs.read_dir(dir).ok() else {
+        return;
     };
-    for (name, meta) in entries {
-        let path = dir.join(&name);
+    let mut stack = vec![WalkFrame {
+        dir: dir.to_path_buf(),
+        entries: entries.into_iter(),
+    }];
+    while let Some(mut frame) = stack.pop() {
+        let Some((name, meta)) = frame.entries.next() else {
+            continue;
+        };
+        let path = frame.dir.join(&name);
         let rel = rel_string(root, &path);
+        let mut child = None;
         if meta.is_link {
             // 链接按目标归类：目标取不到（悬空链接、无权限）就跳过，同 os.path.getsize 失败。
             match fs.metadata(&path) {
@@ -556,15 +596,29 @@ fn walk(
                 Err(_) => {}
             }
         } else if meta.is_dir {
-            if name.starts_with('.') {
-                continue;
+            // 读不了的子目录照样列进 dirs，只是不进去（同 os.walk）。
+            if !name.starts_with('.') {
+                dirs.push(rel);
+                child = fs.read_dir(&path).ok();
             }
-            dirs.push(rel);
-            walk(fs, root, &path, dirs, batch, big, total);
         } else {
             add_file(&rel, meta.len, batch, big, total);
         }
+        // 父目录先放回去，子目录压在它上面：下一轮先处理子目录。
+        stack.push(frame);
+        if let Some(entries) = child {
+            stack.push(WalkFrame {
+                dir: path,
+                entries: entries.into_iter(),
+            });
+        }
     }
+}
+
+/// 目录遍历里正在列的一层：目录本身和它还没处理的条目。
+struct WalkFrame {
+    dir: PathBuf,
+    entries: std::vec::IntoIter<(String, Meta)>,
 }
 
 fn add_file(
@@ -640,6 +694,33 @@ fn arg_u32(args: &Map<String, Value>, key: &str, default: u32) -> u32 {
     u32::try_from(arg_u64(args, key, u64::from(default))).unwrap_or(u32::MAX)
 }
 
+/// 必填的字符串参数：缺失或不是字符串时回错误，不猜默认值。
+/// 参考实现在这些操作上写的是 `a["path"]`，缺键会抛 `KeyError`、回错误响应；
+/// 猜成当前目录的话，`del` 这种操作会作用到整个会话目录上。
+fn arg_required(args: &Map<String, Value>, key: &str) -> Result<String, OpError> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| OpError::Msg(format!("缺少参数: {key}")))
+}
+
+/// 参考实现写的是 `int(a.get(k) or 默认值)`：缺省和显式的 0 都按默认值处理。
+fn arg_u64_or_default(args: &Map<String, Value>, key: &str, default: u64) -> u64 {
+    match arg_u64(args, key, default) {
+        0 => default,
+        value => value,
+    }
+}
+
+/// 参考实现在 `stat`、`get_begin` 里先判存在性，路径不存在时回的是「不存在: <path>」。
+fn missing_as(path: &Path, error: io::Error) -> OpError {
+    if error.kind() == io::ErrorKind::NotFound {
+        OpError::Msg(format!("不存在: {}", path.display()))
+    } else {
+        error.into()
+    }
+}
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -702,3 +783,119 @@ impl From<PlatformError> for OpError {
 }
 
 type OpResult = Result<Map<String, Value>, OpError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::{ReadSeek, WriteSeek};
+    use std::sync::mpsc;
+    use std::thread;
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "测试用的深树只支持读取")
+    }
+
+    fn dir_meta() -> Meta {
+        Meta {
+            is_dir: true,
+            len: 0,
+            mtime: 0,
+            is_link: false,
+        }
+    }
+
+    /// 一棵按需生成的深树：每层只有一个子目录 `d`，到 `depth` 层为止。
+    struct DeepTree {
+        root: PathBuf,
+        depth: usize,
+    }
+
+    impl Fs for DeepTree {
+        fn metadata(&self, _p: &Path) -> io::Result<Meta> {
+            Ok(dir_meta())
+        }
+
+        fn symlink_metadata(&self, p: &Path) -> io::Result<Meta> {
+            self.metadata(p)
+        }
+
+        fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
+            // 每深一层，路径多出「分隔符 + d」两个字符。
+            let level = (p.as_os_str().len() - self.root.as_os_str().len()) / 2;
+            if level >= self.depth {
+                return Ok(Vec::new());
+            }
+            Ok(vec![("d".to_owned(), dir_meta())])
+        }
+
+        fn create_dir_all(&self, _p: &Path) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        fn remove_all(&self, _p: &Path) -> io::Result<()> {
+            Err(unsupported())
+        }
+
+        fn canonicalize(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(unsupported())
+        }
+
+        fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(unsupported())
+        }
+
+        fn open_read(&self, _p: &Path) -> io::Result<Box<dyn ReadSeek>> {
+            Err(unsupported())
+        }
+
+        fn open_rw(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(unsupported())
+        }
+
+        fn create_truncate(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(unsupported())
+        }
+
+        fn read_to_string(&self, _p: &Path) -> io::Result<String> {
+            Err(unsupported())
+        }
+
+        fn write_string(&self, _p: &Path, _s: &str) -> io::Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    #[test]
+    fn walk_does_not_recurse_into_the_thread_stack() {
+        const DEPTH: usize = 3000;
+        const STACK: usize = 128 * 1024;
+        let tree = DeepTree {
+            root: PathBuf::from("/tree"),
+            depth: DEPTH,
+        };
+        let root = tree.root.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        // 放在小栈线程里跑：递归实现到不了这么深，而栈溢出会让整个测试进程被中止。
+        let worker = thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                let mut dirs = Vec::new();
+                walk(
+                    &tree,
+                    &root,
+                    &root,
+                    &mut dirs,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut 0,
+                );
+                let _ = done_tx.send(dirs.len());
+            })
+            .unwrap();
+        match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(count) => assert_eq!(count, DEPTH),
+            Err(error) => panic!("遍历没有在截止时间内结束: {error}"),
+        }
+        worker.join().unwrap();
+    }
+}

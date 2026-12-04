@@ -1,7 +1,7 @@
 //! 会话工作目录与 `--root` 路径守卫（spec §4.4 文首、§5；py:483–515）。
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::fs::Fs;
 
@@ -50,7 +50,30 @@ impl Session {
 /// 对应参考实现的 `os.path.normpath(os.path.abspath(p))`，`cd ..` 之后回给控制端的 `cwd`
 /// 不能带着 `..`。
 fn lexical_absolute(path: PathBuf) -> io::Result<PathBuf> {
-    std::path::absolute(path).map(display_path)
+    std::path::absolute(path)
+        .map(dots_resolved)
+        .map(display_path)
+}
+
+/// 按路径组件消解 `..`：前一段是普通目录名就回退一级，紧跟在根目录后面的 `..` 直接去掉
+/// （同 `os.path.normpath`）。`std::path::absolute` 只在 Windows 上做这件事，POSIX 上会保留 `..`。
+fn dots_resolved(path: PathBuf) -> PathBuf {
+    let mut resolved = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(
+                    resolved.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    resolved.pop();
+                }
+            }
+            component => resolved.push(component.as_os_str()),
+        }
+    }
+    resolved
 }
 
 /// 去掉 Windows 的 `\\?\` 前缀。`std::path::absolute` 和 `canonicalize` 都会加这个前缀，
@@ -90,7 +113,9 @@ pub fn safe_join(fs: &dyn Fs, base: &Path, rel: &str, root: Option<&Path>) -> io
 }
 
 fn check_root(fs: &dyn Fs, root: &Path, candidate: PathBuf) -> io::Result<PathBuf> {
-    let canonical_root = fs.canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // root 本身可能还不存在（全新部署时 `--root` 指向还没建的目录）：和候选项用同一种方式解析，
+    // 否则一边带 Windows 的 `\\?\` 前缀、一边不带，前缀比较永远对不上，所有路径都会被误判越界。
+    let canonical_root = canonicalize_lenient(fs, root)?;
     let canonical_candidate = canonicalize_lenient(fs, &candidate)?;
     if !is_within(&canonical_root, &canonical_candidate) {
         return Err(io::Error::new(
@@ -155,5 +180,26 @@ fn is_within(root: &Path, candidate: &Path) -> bool {
     #[cfg(not(windows))]
     {
         candidate.starts_with(root)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dots_are_resolved_on_every_platform() {
+        // 用 `/` 分隔：Windows 上同样按组件切开，两种平台的期望值写法一致。
+        assert_eq!(
+            dots_resolved(PathBuf::from("/a/./b/../c")),
+            PathBuf::from("/a/c")
+        );
+        assert_eq!(dots_resolved(PathBuf::from("/../a")), PathBuf::from("/a"));
+        assert_eq!(
+            dots_resolved(PathBuf::from("/a/b/../..")),
+            PathBuf::from("/")
+        );
+        assert_eq!(dots_resolved(PathBuf::from("/a/..")), PathBuf::from("/"));
+        assert_eq!(dots_resolved(PathBuf::from("/")), PathBuf::from("/"));
     }
 }

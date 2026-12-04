@@ -1,6 +1,7 @@
 //! 数据通道令牌表：32 字节随机 hex，TTL 120 s，每次使用续期（spec §5；py:518–541）。
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -59,14 +60,17 @@ pub struct Tokens {
 
 impl Tokens {
     /// 登记一条工作，返回新令牌；顺带清掉已过期的令牌。
-    pub fn issue(&self, rec: TokenRec, now: Duration) -> String {
+    /// 系统随机数拿不到时回错误，由调用方回给控制端，不让连接线程 panic。
+    /// Note: 为什么连接线程里不允许 `expect`，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-connection-threads-never-die.md
+    pub fn issue(&self, rec: TokenRec, now: Duration) -> io::Result<String> {
         let mut raw = [0u8; 32];
-        getrandom::fill(&mut raw).expect("系统随机数不可用");
+        getrandom::fill(&mut raw)
+            .map_err(|error| io::Error::other(format!("系统随机数不可用: {error}")))?;
         let token = ratdesk_proto::hex::encode(&raw);
         let mut map = self.lock();
         map.retain(|_, (_, expires)| *expires > now);
         map.insert(token.clone(), (Arc::new(rec), now + TOKEN_TTL));
-        token
+        Ok(token)
     }
 
     /// 查令牌；有效则续期并返回，过期或不存在返回 `None`。

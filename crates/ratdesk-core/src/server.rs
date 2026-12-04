@@ -26,7 +26,7 @@ pub trait Conn: Read + Write + Send {
 }
 
 /// 被控端启动参数（对应 `serve` 的命令行开关）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServerConfig {
     pub password: String,
     pub root: Option<PathBuf>,
@@ -34,6 +34,20 @@ pub struct ServerConfig {
     pub read_only: bool,
     /// 回给控制端的 `app` 版本串。
     pub app_version: String,
+}
+
+impl std::fmt::Debug for ServerConfig {
+    /// 带着连接密码，不能进 Debug 输出。
+    /// Note: 凭据不进日志的统一规则，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-secrets-stay-out-of-logs.md
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServerConfig")
+            .field("password", &"<redacted>")
+            .field("root", &self.root)
+            .field("no_exec", &self.no_exec)
+            .field("read_only", &self.read_only)
+            .field("app_version", &self.app_version)
+            .finish()
+    }
 }
 
 /// 所有连接共享的被控端状态。
@@ -172,4 +186,23 @@ fn error(message: impl Into<String>) -> Map<String, Value> {
     out.insert("ok".into(), Value::Bool(false));
     out.insert("error".into(), message.into().into());
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_shows_the_password() {
+        let config = ServerConfig {
+            password: "hunter2".to_owned(),
+            root: None,
+            no_exec: false,
+            read_only: false,
+            app_version: "rust-test".to_owned(),
+        };
+        let shown = format!("{config:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
 }

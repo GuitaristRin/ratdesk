@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use common::{HELPER_DEADLINE, run_helper};
 use common::{TempDir, write_file};
 use ratdesk_core::fs::{Fs, Meta};
+use ratdesk_core::session::Session;
 use ratdesk_platform::realfs::RealFs;
 
 /// 建一个指向 `target` 的目录链接：Windows 用 junction（不需要特权），类 Unix 用符号链接。
@@ -270,4 +271,21 @@ fn helper_commands_are_bounded() {
         "超时后应及时返回，实际等了 {:?}",
         started.elapsed()
     );
+}
+
+/// `--root` 指向还没建的目录时，守卫也要认得出 root 里的路径。真实文件系统的 canonicalize 带
+/// Windows 的 `\\?\` 前缀，root 取回退值时不带，两边前缀不一致会让 root 里的路径全部被误判越界。
+/// 内存实现没有这个前缀，复现不出来，所以放在真实文件系统上测。
+#[test]
+fn root_that_does_not_exist_yet_is_still_a_root() {
+    let dir = TempDir::new();
+    let root = dir.path().join("fresh-root");
+    let session = Session::new(Some(root.clone()), dir.path().to_path_buf());
+
+    let inside = session
+        .resolve(&RealFs, "sub/file.txt")
+        .expect("root 里的路径应当放行");
+    assert_eq!(inside, root.join("sub").join("file.txt"));
+    let outside = session.resolve(&RealFs, "..").unwrap_err();
+    assert_eq!(outside.kind(), io::ErrorKind::PermissionDenied, "{outside}");
 }
