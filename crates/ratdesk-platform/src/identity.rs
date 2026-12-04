@@ -41,7 +41,9 @@ fn system_host_name() -> Option<String> {
 fn system_user_name() -> Option<String> {
     use windows::Win32::System::WindowsProgramming::GetUserNameW;
 
-    let mut buffer = [0u16; 256];
+    // Windows 用户名最长 UNLEN 个字符，缓冲要再留一个位置给结尾的 NUL。
+    const UNLEN: usize = 256;
+    let mut buffer = [0u16; UNLEN + 1];
     let mut len = buffer.len() as u32;
     // SAFETY: 缓冲区可写，长度与传入的 pcbBuffer 一致；GetUserNameW 只往这块缓冲区写。
     unsafe { GetUserNameW(Some(windows::core::PWSTR(buffer.as_mut_ptr())), &mut len) }.ok()?;

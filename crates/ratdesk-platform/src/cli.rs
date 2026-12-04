@@ -4,7 +4,7 @@
 
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -56,7 +56,7 @@ impl System for CliSystem {
                     let out = stdout_rx.recv().unwrap_or_default();
                     let err = stderr_rx.recv().unwrap_or_default();
                     return Ok(ExecOutput {
-                        code: status.code().unwrap_or(-1),
+                        code: exit_code(&status),
                         elapsed: start.elapsed(),
                         stdout: out,
                         stderr: err,
@@ -68,14 +68,15 @@ impl System for CliSystem {
             if start.elapsed() >= timeout {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _out = stdout_rx.recv().unwrap_or_default();
+                let out = stdout_rx.recv().unwrap_or_default();
                 let mut err = stderr_rx.recv().unwrap_or_default();
-                let mut prefixed = format!("TIMEOUT after {}s\n", timeout.as_secs()).into_bytes();
+                // 同参考实现：超时前已经产出的 stdout 照常带回，stderr 前面接一段超时说明。
+                let mut prefixed = format!("TIMEOUT after {}s", timeout.as_secs()).into_bytes();
                 prefixed.append(&mut err);
                 return Ok(ExecOutput {
                     code: -1,
                     elapsed: start.elapsed(),
-                    stdout: Vec::new(),
+                    stdout: out,
                     stderr: prefixed,
                 });
             }
@@ -115,6 +116,21 @@ impl System for CliSystem {
         );
         out
     }
+}
+
+/// 退出码：正常退出取 `code`；类 Unix 上被信号终止时是负的信号号，同参考实现的 `returncode`。
+fn exit_code(status: &ExitStatus) -> i32 {
+    if let Some(code) = status.code() {
+        return code;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return -signal;
+        }
+    }
+    -1
 }
 
 fn shell_command(cmd: &str) -> Command {

@@ -5,10 +5,9 @@
 //! 对外只暴露安全接口。初始化惰性 + 显式门控；能力缺失时对应字段为 `None`，
 //! `caps` 如实上报，不静默降级（见 .agents/notes/implemented/bug-fix/2026-12-04-rust-read-only-gating-and-caps.md）。
 //!
-//! **状态：骨架（未实现）。** Windows 部分归 WP5，X11 部分归 WP6，`RealFs` 与 `cli` 归 WP2。
+//! **状态：** `RealFs`、`CliSystem`（exec / info）、主机名与用户名、命令输出解码已实现；
+//! 抓屏 / 键鼠 / 剪贴板的 Windows 部分归 WP5，X11 部分归 WP6，[`detect`] 还是桩。
 #![deny(clippy::undocumented_unsafe_blocks)]
-// 骨架期：桩函数不使用参数。对应工作包完成后删掉这一行，并保证 clippy 仍零告警。
-#![allow(unused_variables)]
 
 pub mod cli;
 pub mod identity;

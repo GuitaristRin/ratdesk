@@ -7,6 +7,8 @@ mod common;
 
 use std::fs;
 use std::path::Path;
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 use common::TempDir;
@@ -15,11 +17,27 @@ use ratdesk_platform::cli::CliSystem;
 
 /// `exec` 自带超时和杀进程；这里再给一个短上限，命令卡住时测试快速失败，而不是等默认的 1 小时。
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
+/// 等 `exec` 返回的上限。它只结束直接子进程，子孙进程还拿着输出管道时要等它们退出。
+const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 fn exec(cmd: &str, cwd: &Path) -> ExecOutput {
     CliSystem
         .exec(cmd, cwd, EXEC_TIMEOUT)
         .expect("应能启动 shell")
+}
+
+/// 在等待线程里跑 `exec`，最多等 [`WAIT_LIMIT`]：实现有问题时测试带着诊断信息失败，而不是挂住。
+fn exec_bounded(cmd: &str, cwd: &Path, timeout: Duration) -> ExecOutput {
+    let cwd = cwd.to_path_buf();
+    let command = cmd.to_owned();
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = tx.send(CliSystem.exec(&command, &cwd, timeout));
+    });
+    match rx.recv_timeout(WAIT_LIMIT) {
+        Ok(result) => result.expect("应能启动 shell"),
+        Err(error) => panic!("exec {cmd:?} 在 {WAIT_LIMIT:?} 内没有返回: {error}"),
+    }
 }
 
 /// 跑一条应当成功的命令，返回解码后的 stdout（去掉行尾换行）。
@@ -121,4 +139,39 @@ fn exec_runs_in_the_session_directory() {
     } else {
         assert_eq!(printed, expected);
     }
+}
+
+/// 超时：退出码 -1，超时前已经产出的 stdout 照常带回（同参考实现），stderr 前面接超时说明。
+#[test]
+fn timeout_keeps_the_output_produced_before_it() {
+    let dir = TempDir::new();
+    let timeout = Duration::from_millis(1500);
+    // 先输出一行，再拖过超时。拖时间的命令自己会退出，被结束的 shell 留下的输出管道到那时才关闭。
+    #[cfg(windows)]
+    let cmd = "echo before-timeout & ping -n 5 127.0.0.1 > NUL 2>&1";
+    #[cfg(not(windows))]
+    let cmd = "echo before-timeout; sleep 4";
+    let output = exec_bounded(cmd, dir.path(), timeout);
+    assert_eq!(output.code, -1, "{output:?}");
+    assert_eq!(
+        CliSystem
+            .decode_output(&output.stdout)
+            .trim_end()
+            .to_owned(),
+        "before-timeout"
+    );
+    assert!(
+        output.stderr.starts_with(b"TIMEOUT after 1s"),
+        "{:?}",
+        output.stderr
+    );
+}
+
+/// 类 Unix：被信号终止的进程，退出码是负的信号号，同参考实现的 `returncode`。
+#[cfg(unix)]
+#[test]
+fn signal_exit_code_is_negative() {
+    let dir = TempDir::new();
+    let output = exec_bounded("kill -9 $$", dir.path(), EXEC_TIMEOUT);
+    assert_eq!(output.code, -9, "{output:?}");
 }
