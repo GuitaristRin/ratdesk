@@ -80,3 +80,18 @@ fn cert_generation_is_stable() {
     assert_eq!(config.max_early_data_size, 0);
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn server_does_not_issue_session_tickets() {
+    // 参考实现把 `ctx.num_tickets` 设成 0（py:1289）：控制端的数据连接发完就关、不读回，
+    // 留在它接收缓冲里的票据会让关闭变成复位，被控端还没读走的数据就丢了（上传丢尾）。
+    // 实测 Python 控制端连 Rust 被控端：不关会话恢复时 5 字节的上传都会传成 0 字节。
+    let dir = temp_dir("cert-tickets");
+    let cert = load_or_create(&dir).unwrap();
+    let config = server_config(&cert).unwrap();
+    assert_eq!(
+        config.send_tls13_tickets, 0,
+        "被控端不能发 TLS 1.3 会话票据"
+    );
+    let _ = fs::remove_dir_all(dir);
+}

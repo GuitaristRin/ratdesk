@@ -60,7 +60,10 @@ impl Conn for TlsConn {
     }
 }
 
-/// 被控端配置：TLS 1.2+，用已加载的证书。
+/// 被控端配置：TLS 1.2+，用已加载的证书；不发会话票据。
+///
+/// Note: 为什么不能发票据，见
+/// .agents/notes/implemented/bug-fix/2026-12-04-rust-server-sends-no-tls-session-tickets.md
 pub fn server_config(cert: &CertBundle) -> io::Result<Arc<rustls::ServerConfig>> {
     let chain = vec![CertificateDer::from(cert.cert_der.clone())];
     let key = match cert.key_kind {
@@ -74,9 +77,13 @@ pub fn server_config(cert: &CertBundle) -> io::Result<Arc<rustls::ServerConfig>>
     // with_single_cert 会拒绝它。这里只把证书原样交给客户端，不在服务端重新解析，
     // 以保住老用户的证书指纹与目标机 ID（参 DECISIONS D6）。
     let certified = Arc::new(rustls::sign::CertifiedKey::new(chain, signing_key));
-    let config = rustls::ServerConfig::builder()
+    let mut config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(Arc::new(StaticResolver { certified }));
+    // 不发 TLS 1.3 会话票据（rustls 默认在握手后立刻发 2 张）。参考实现把 `ctx.num_tickets` 设成 0（py:1289），
+    // 原因相同：控制端的数据连接发完就关、不读回，票据留在它的接收缓冲里没读，关闭时系统发的是复位包
+    // 而不是正常关闭，被控端还没读走的数据随之丢失——表现为上传丢尾、`put_end` 大小不符。
+    config.send_tls13_tickets = 0;
     Ok(Arc::new(config))
 }
 
