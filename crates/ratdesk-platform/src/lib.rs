@@ -3,7 +3,7 @@
 //!
 //! 全仓唯一允许 `unsafe` 的 crate：每个 `unsafe` 块必须带 `// SAFETY:` 注释，
 //! 对外只暴露安全接口。初始化惰性 + 显式门控；能力缺失时对应字段为 `None`，
-//! `caps` 如实上报，不静默降级（参 工作台 08 §4、§5）。
+//! `caps` 如实上报，不静默降级（见 .agents/notes/implemented/bug-fix/2026-12-04-rust-read-only-gating-and-caps.md）。
 //!
 //! **状态：骨架（未实现）。** Windows 部分归 WP5，X11 部分归 WP6，`RealFs` 与 `cli` 归 WP2。
 #![deny(clippy::undocumented_unsafe_blocks)]

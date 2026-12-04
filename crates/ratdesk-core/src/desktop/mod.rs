@@ -34,6 +34,8 @@ pub struct DesktopState {
     pub clip_sync: bool,
     /// 只读查看（`view` 消息）。
     pub ro: bool,
+    /// 被控端以 `--read-only` 启动时为真：会话强制只读，控制端的 `view` 不能解除。
+    pub force_ro: bool,
     /// 画面暂停中（此时丢弃键鼠注入）。
     pub paused: bool,
     /// 最近一次由控制端写入的剪贴板文本（避免回声）。

@@ -29,8 +29,20 @@ pub const NOEXEC_OPS: &[&str] = &[
     "desktop",
     "desktop_begin",
 ];
-/// `--read-only` 时拒绝的操作（门控 RO）。
-pub const READONLY_OPS: &[&str] = &["put_file", "put_batch", "mkdir", "mkdirs", "del"];
+// Note: 新增能改动被控端的操作时要登记到这里，caps 的取值规则也在同一篇笔记里，
+// 见 .agents/notes/implemented/bug-fix/2026-12-04-rust-read-only-gating-and-caps.md
+/// `--read-only` 时拒绝的操作（门控 RO）。只读是「可看不可控」：除了文件写入，
+/// 能改动被控端的 `exec`、`clip_set`、`msg` 一并拒绝，不能靠 `exec` 绕过。
+pub const READONLY_OPS: &[&str] = &[
+    "put_file",
+    "put_batch",
+    "mkdir",
+    "mkdirs",
+    "del",
+    "exec",
+    "clip_set",
+    "msg",
+];
 
 const BATCH_SMALL_MAX: u64 = 8 * 1024 * 1024;
 const BATCH_LIMIT: usize = 20_000;
@@ -51,7 +63,7 @@ pub fn dispatch(
         return error("被控端为纯文件模式(--no-exec)，该操作已禁用");
     }
     if ctx.config.read_only && READONLY_OPS.contains(&op.as_str()) {
-        return error("被控端为只读模式(--read-only)，写入操作已禁用");
+        return error("被控端为只读模式(--read-only)，该写入/控制操作已禁用");
     }
 
     let result = match op.as_str() {
@@ -446,6 +458,8 @@ fn op_desktop_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
         Quality::Fluent | Quality::Eco => 2,
         _ => 1,
     };
+    // 被控端以 --read-only 启动时会话强制只读：控制端的 view 消息不能解除（WP4 输入循环据此拦截注入）。
+    let force_ro = ctx.config.read_only;
     let state = DesktopState {
         quality,
         monitors: monitors.clone(),
@@ -454,7 +468,8 @@ fn op_desktop_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
         cur_scale,
         resync: false,
         clip_sync: false,
-        ro: false,
+        ro: force_ro,
+        force_ro,
         paused: false,
         clip_last: None,
     };
@@ -487,7 +502,11 @@ fn op_info(ctx: &ServerCtx, sess: &Session) -> Map<String, Value> {
             .into(),
     );
     out.insert("cwd".into(), path_text(&sess.cwd).into());
-    out.insert("caps".into(), to_value(&ctx.platform.caps()));
+    // caps 同时反映平台能力和 --read-only / --no-exec 策略，控制端据此置灰不可用的入口。
+    out.insert(
+        "caps".into(),
+        to_value(&ctx.platform.caps(ctx.config.read_only, ctx.config.no_exec)),
+    );
     out
 }
 

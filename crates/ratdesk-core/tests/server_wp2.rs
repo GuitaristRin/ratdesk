@@ -1169,6 +1169,74 @@ fn cd_without_root_is_normalized() {
 }
 
 #[test]
+fn read_only_blocks_writes_and_control() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.file(root.join("a.txt"), b"hello".to_vec());
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, true);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 只读是「可看不可控」：除了写文件，exec / clip_set / msg 这些能改动被控端的操作也要挡住。
+    for op in [
+        "put_file",
+        "put_batch",
+        "mkdir",
+        "mkdirs",
+        "del",
+        "exec",
+        "clip_set",
+        "msg",
+    ] {
+        let response = c.call(op, json!({"cmd": "echo hi", "text": "x", "path": "a.txt"}));
+        assert_eq!(response["ok"], false, "{op}");
+        let error = response["error"].as_str().unwrap();
+        assert!(
+            error.contains("只读") && error.contains("写入/控制操作已禁用"),
+            "{op}: {error}"
+        );
+    }
+    assert_eq!(c.call("ls", json!({}))["ok"], true);
+    assert_eq!(c.call("stat", json!({"path": "a.txt"}))["size"], 5);
+    assert_eq!(file_content(&fs, &root.join("a.txt")), b"hello".to_vec());
+
+    let caps = &c.call("info", json!({}))["caps"];
+    assert_eq!(caps["read_only"], true);
+    assert_eq!(caps["no_exec"], false);
+    assert_eq!(caps["exec"], false);
+    assert_eq!(caps["clip_write"], false);
+    assert_eq!(caps["msg"], false);
+    c.bye();
+}
+
+#[test]
+fn caps_follow_the_no_exec_and_read_only_switches() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    for (no_exec, read_only) in [(false, false), (true, false)] {
+        let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), no_exec, read_only);
+        let mut c = Connector::new(ctx);
+        c.auth("pw");
+        let caps = &c.call("info", json!({}))["caps"];
+        assert_eq!(caps["no_exec"], no_exec);
+        assert_eq!(caps["read_only"], read_only);
+        assert_eq!(caps["exec"], !no_exec && !read_only);
+        // 纯文件模式下桌面、截图、剪贴板一律不可用。
+        assert_eq!(caps["desktop"], false);
+        assert_eq!(caps["screen"], false);
+        assert_eq!(caps["clip"], false);
+        let exec = c.call("exec", json!({"cmd": "echo hi"}));
+        assert_eq!(exec["ok"], !no_exec);
+        if no_exec {
+            assert!(exec["error"].as_str().unwrap().contains("纯文件模式"));
+        }
+        c.bye();
+    }
+}
+
+#[test]
 fn stream_count_falls_back_to_auto_when_zero() {
     let fs = Arc::new(MemFs::new());
     let root = base().join("root");

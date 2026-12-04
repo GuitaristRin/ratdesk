@@ -131,16 +131,22 @@ impl fmt::Debug for Platform {
 }
 
 impl Platform {
-    /// 按实际具备的能力生成 `caps`（spec §4.4），不夸大。
-    pub fn caps(&self) -> Caps {
-        let desktop = self.capturer.is_some();
+    /// 按实际具备的能力和启动策略生成 `caps`（spec §4.4），不夸大。
+    /// 平台能力和策略分开叠加：`--no-exec` 关掉对应的能力开关，`--read-only` 再把能改动被控端的入口关掉。
+    pub fn caps(&self, read_only: bool, no_exec: bool) -> Caps {
+        let desktop = self.capturer.is_some() && !no_exec;
+        let clip = self.clipboard.is_some() && !no_exec;
+        let writable = !read_only && !no_exec;
         Caps {
             platform: self.name.to_owned(),
             desktop,
             screen: desktop,
-            exec: true,
-            clip: self.clipboard.is_some(),
-            msg: desktop,
+            exec: !no_exec && !read_only,
+            clip,
+            clip_write: clip && writable,
+            msg: desktop && writable,
+            read_only,
+            no_exec,
         }
     }
 }

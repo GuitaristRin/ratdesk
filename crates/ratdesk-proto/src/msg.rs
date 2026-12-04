@@ -86,6 +86,15 @@ pub struct Caps {
     pub exec: bool,
     pub clip: bool,
     pub msg: bool,
+    /// 能否写远端剪贴板（`clip_set`、桌面输入通道的 `clip`）。
+    #[serde(default)]
+    pub clip_write: bool,
+    /// 被控端以 `--read-only` 启动。
+    #[serde(default)]
+    pub read_only: bool,
+    /// 被控端以 `--no-exec` 启动。
+    #[serde(default)]
+    pub no_exec: bool,
 }
 
 impl Caps {
@@ -97,7 +106,10 @@ impl Caps {
             screen: true,
             exec: true,
             clip: true,
+            clip_write: true,
             msg: true,
+            read_only: false,
+            no_exec: false,
         }
     }
 }
