@@ -1,4 +1,6 @@
 //! 无图形会话时的 `System` 实现：只有 exec 和 info；截图 / 消息框返回 `Unsupported`（照实上报，不假装成功）。
+//! Note: 命令串为什么必须原样交给 shell、输出怎么解码，见
+//! .agents/notes/implemented/bug-fix/2026-12-04-rust-exec-shell-and-identity.md
 
 use std::io::Read;
 use std::path::Path;
@@ -82,7 +84,15 @@ impl System for CliSystem {
     }
 
     fn decode_output(&self, bytes: &[u8]) -> String {
-        String::from_utf8_lossy(bytes).into_owned()
+        crate::locale::decode_command_output(bytes)
+    }
+
+    fn host_name(&self) -> String {
+        crate::identity::host_name()
+    }
+
+    fn user_name(&self) -> String {
+        crate::identity::user_name()
     }
 
     fn screenshot_png(&self) -> PResult<Vec<u8>> {
@@ -108,10 +118,15 @@ impl System for CliSystem {
 }
 
 fn shell_command(cmd: &str) -> Command {
+    // 整条命令必须原样交给 shell。Command::arg 会按 C 运行库的规则把参数里的双引号转义成
+    // 反斜杠加引号，cmd.exe 不认这套规则，带引号的命令（dir "C:\Program Files"）会被改坏。
+    // 参考实现用 subprocess 的 shell=True，命令串同样是不加转义地交给 cmd /c 的。
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+
         let mut command = Command::new("cmd");
-        command.arg("/C").arg(cmd);
+        command.arg("/C").raw_arg(cmd);
         command
     }
     #[cfg(not(windows))]

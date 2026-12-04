@@ -11,6 +11,8 @@
 #![allow(unused_variables)]
 
 pub mod cli;
+pub mod identity;
+pub mod locale;
 pub mod realfs;
 #[cfg(windows)]
 pub mod win;

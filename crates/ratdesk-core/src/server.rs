@@ -127,8 +127,8 @@ fn control(
     let mut session = Session::new(ctx.config.root.clone(), ctx.process_cwd.clone());
     let mut authenticated = ok();
     authenticated.insert("proof".into(), auth::proof_server(&key, &salt, &nc).into());
-    authenticated.insert("host".into(), host_name().into());
-    authenticated.insert("user".into(), user_name().into());
+    authenticated.insert("host".into(), ctx.platform.system.host_name().into());
+    authenticated.insert("user".into(), ctx.platform.system.user_name().into());
     authenticated.insert(
         "cwd".into(),
         session.cwd.to_string_lossy().into_owned().into(),
@@ -172,16 +172,4 @@ fn error(message: impl Into<String>) -> Map<String, Value> {
     out.insert("ok".into(), Value::Bool(false));
     out.insert("error".into(), message.into().into());
     out
-}
-
-pub(crate) fn host_name() -> String {
-    std::env::var("COMPUTERNAME")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "unknown".into())
-}
-
-pub(crate) fn user_name() -> String {
-    std::env::var("USERNAME")
-        .or_else(|_| std::env::var("USER"))
-        .unwrap_or_else(|_| "unknown".into())
 }

@@ -14,7 +14,7 @@ use crate::desktop::{DesktopShared, DesktopState, quality};
 use crate::fs::Fs;
 use crate::platform::PlatformError;
 use crate::resume::{Sidecar, sidecar_path};
-use crate::server::{ServerCtx, host_name, user_name};
+use crate::server::ServerCtx;
 use crate::session::{Session, safe_join};
 use crate::tokens::{BatchStats, TokenRec};
 
@@ -456,8 +456,8 @@ fn op_desktop_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
 fn op_info(ctx: &ServerCtx, sess: &Session) -> Map<String, Value> {
     let mut out = ok();
     out.extend(ctx.platform.system.info());
-    out.insert("host".into(), host_name().into());
-    out.insert("user".into(), user_name().into());
+    out.insert("host".into(), ctx.platform.system.host_name().into());
+    out.insert("user".into(), ctx.platform.system.user_name().into());
     out.insert("platform".into(), ctx.platform.name.into());
     // 现有 Python 控制端无条件读取 info.python；Rust 端填自己的版本串，避免它 KeyError。
     out.insert("python".into(), ctx.config.app_version.clone().into());

@@ -92,6 +92,19 @@ pub trait System: Send + Sync {
     fn msgbox(&self, text: &str) -> PResult<()>;
     /// `info` 里的平台字段：`platform` 描述串、`mem_total`、`mem_free` 等。
     fn info(&self) -> serde_json::Map<String, serde_json::Value>;
+    /// 本机主机名（握手响应和 `info` 用）。默认读环境变量；服务进程里不一定有这些变量，
+    /// 平台实现应当改用系统接口。
+    fn host_name(&self) -> String {
+        std::env::var("COMPUTERNAME")
+            .or_else(|_| std::env::var("HOSTNAME"))
+            .unwrap_or_else(|_| "unknown".into())
+    }
+    /// 当前用户名，同上。
+    fn user_name(&self) -> String {
+        std::env::var("USERNAME")
+            .or_else(|_| std::env::var("USER"))
+            .unwrap_or_else(|_| "unknown".into())
+    }
 }
 
 /// 抓屏器工厂（每个桌面会话调用一次）。
