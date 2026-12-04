@@ -39,13 +39,16 @@
 |---|---|---|---|
 | `--read-only` 门控 | 只拦 `put_file put_batch mkdir mkdirs del`，文案「写入操作已禁用」 | 另拦 `exec`、`clip_set`、`msg`，文案「该写入/控制操作已禁用」 | 只读是「可看不可控」，留着 `exec` 等于没有只读。与 §0.3 的审计修复一致 |
 | `info.caps` | `exec`、`msg` 等恒为 true，不反映启动开关 | 新增 `read_only`、`no_exec`、`clip_write`；RO 时 `exec`、`clip_write`、`msg` 为 false，NX 时 `desktop`、`screen`、`clip`、`exec` 等为 false | 控制端按 `caps` 置灰入口，不能夸大能力。与 §0.3 的审计修复一致 |
-| `nstreams` 缺省或为 0 | `put_file`、`get_file` 都按 1 段处理 | 都按 `auto_streams(size)` 分段 | 大文件只有一路连接。与 §0.3 的审计修复一致 |
+| `nstreams` 缺省或为 0 | 全新上传按 `auto_streams(size)`（py:789）；续传而 sidecar 没记分段数时按 1 段（py:777–778）；`get_file` 按 1 段（py:863） | 这三处都按 `auto_streams(size)`；续传时 sidecar 记了分段数仍以它为准 | `get_file` 的大文件只有一路连接。与 §0.3 的审计修复一致 |
 | `put_end` | 直接比对文件大小 | 先等在途的 `put` 数据连接写完（总上限 30 s，5 s 无进展也结束），再比对 | 控制端 `sendall` 一返回就能发 `put_end`，这时数据可能还没落盘，会被误判成失败。与 §0.3 的审计修复一致 |
 | 续传的分段数 | sidecar 没记 `nstreams` 时按 1 段 | sidecar 没记时用控制端这次给的 `nstreams`，再没有就 `auto_streams(size)` | 同上 |
 | 目录遍历 | `os.walk` 会跟着 junction 一路递归，遇到指向自己的 junction 要到路径超长才停 | 目录链接（junction、符号链接）只登记进 `dirs`，不进去 | 避免成环和越界遍历 |
 | `ls` 里的目录链接 | Windows 上 junction 是 `d:1`、目录符号链接是 `d:0`；类 Unix 上符号链接都是 `d:0` | Windows 上 junction 和目录符号链接都是 `d:1`；类 Unix 一致 | 标准库分不出 junction 和目录符号链接；控制端要能把它们当文件夹点进去 |
 | `del` 一个链接 | 先解析到目标，删掉的是**目标**；目标是目录时连内容一起递归删 | 路径本身是链接时只删链接，不动目标 | 删一个 junction 不应该把目标目录的内容删光 |
 | 子进程输出解码 | utf-8 → gbk → cp936 → locale → latin-1 | UTF-8 → 936 → 系统 ANSI 代码页 → 系统 OEM 代码页 → latin-1 | 标准库不带编码表，改用系统接口；比参考实现多试一个 OEM 代码页 |
+| 证书文件只缺一个 | `server_cert.pem`、`server_key.pem` 缺任何一个都重新生成一对（py:386），目标机 ID 随之改变 | 只有两个都不存在才生成；只缺一个时报错退出、不覆盖，提示修复或删除后重启 | 重新生成等于悄悄换掉目标机的身份。只剩一个文件多半是文件损坏或磁盘出了问题，该由人来确认 |
+| `known_hosts.json` 损坏 | 读不出来就当空记录（py:1420–1426），所有主机重新按首次连接处理 | 解析失败时报错、不连接（`ratdesk-net` 的 `tofu`） | 当空记录等于把「指纹变化即拦截」整体关掉，而用户只看到一句「首次连接」，不知道记录已经丢了 |
+| 操作缺必填参数 | 回 `KeyError: 'path'` | 回 `缺少参数: path` | 两边都拒绝、都不猜默认值，只是文案不同；文案面向人，控制端原样显示 |
 
 ### 0.3 主仓库里尚未合并的参考实现改动
 
@@ -167,6 +170,15 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 - 解析会跟随路径上的符号链接，**包括目标还不存在的悬空链接**（`os.path.realpath` 的行为）：
   root 里的一个悬空链接不能把写入引到 root 外。链接层数超过 32 层时报错，既不算越界、也不放行。
 - 没设 `--root` 时只做词法规范化：先消解 `.` 和 `..`，所以 `cd ..` 之后回给控制端的 `cwd` 里不带 `..`。
+- 规范化按路径组件做，不依赖平台的系统调用：`std::path::absolute` 只在 Windows 上消解 `..`，POSIX 上原样保留。
+- `--root` 指向的目录可以还不存在（全新部署）。这时候它照样是一个 root：解析后的路径落在它下面才算在内。
+
+`stat`、`mkdir`、`mkdirs`、`del`、`put_file`、`put_end`、`put_batch`、`get_begin`、`get_file` 的 `path` 是**必填**：
+缺失或不是字符串时回 `{"ok":false,"error":"缺少参数: path"}`，不按当前目录猜。参考实现在这几处写的是 `a["path"]`，
+结果同样是拒绝（见 §0.2）。只有 `ls`、`cd` 的 `path` 可以省略，默认 `.`。
+
+必填不等于非空：`path` 是空串时照样按当前目录解析，参考实现也是这样。`del` 带空 `path` 会删掉整个会话目录，
+控制端不要发出空的 `path`。
 
 | op | 参数 | 成功响应字段 | 门控 |
 |---|---|---|---|
@@ -183,14 +195,14 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 | `put_batch_end` | `token` | `files, bytes, done[rel]` | |
 | `get_begin` | `path, only?[rel]` | 文件：`kind:"file", base, size`；目录：`kind:"batch", base, token, dirs[], batch[{rel,size}], big[{rel,size}], total` | |
 | `get_file` | `path, nstreams?` | `size, token, ranges` | |
-| `exec` | `cmd, timeout?`（默认 3600，最大 86400） | `code, elapsed, out, err`（各截断到 8 MiB） | NX, RO |
+| `exec` | `cmd, timeout?`（缺省或 0 按 3600，最大 86400） | `code, elapsed, out, err`（各截断到 8 MiB） | NX, RO |
 | `screen` | — | `png`（base64） | NX |
 | `msg` | `text` | — | NX, RO |
 | `clip_get` | — | `text` | NX |
 | `clip_set` | `text` | — | NX, RO |
 | `desktop_begin` | `quality?, view_w?` | `token, quality, monitors[{x,y,w,h,primary?}], max_scale` | NX |
 | `info` | — | `host, user, platform, cpu, cwd, caps, disk_total?, disk_free?, mem_total?, mem_free?` | |
-| `speed_begin` | `mb?`（默认 256，最大 8192）, `dir:"down"\|"up"` | `token, size` | |
+| `speed_begin` | `mb?`（缺省或 0 按 256，最大 8192）, `dir:"down"\|"up"` | `token, size` | |
 
 门控：`NX` = 被控端 `--no-exec` 时拒绝；`RO` = `--read-only` 时拒绝（py:1184–1193）。
 拒绝时回 `{"ok":false,"error":<文案>}`：NX 是「被控端为纯文件模式(--no-exec)，该操作已禁用」，
@@ -203,18 +215,25 @@ RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用
   `d`、`s` 取的是**不跟随链接**的元数据（py:742 `_entries`）：Windows 上 junction 在 `os.lstat` 里就是目录，
   所以是 `d:1`、`s:0`。指向文件的符号链接是 `d:0`。
 - 判断参数路径的类型时**跟随**链接：`ls`、`cd` 可以进目录链接，`stat` 报目标的大小，悬空链接按「不存在」处理。
-- `del`：存在性按跟随链接判断，悬空链接回 `不存在: <path>`。路径本身是链接时只删链接、不动目标
-  （Rust 端行为，见 §0.2）。
-- `put_file` 会先建父目录（py:760–762）。`nstreams` 缺省或为 0 时按 `auto_streams(size)` 分段（见 §0.2）。
+- 路径不存在时的文案：`stat`、`get_begin` 回 `不存在: <path>`（py:732、py:810），`get_file` 回 `不是文件: <path>`。
+- `del`：存在性按跟随链接判断，悬空链接回 `不存在: <path>`（py:750）。路径本身是链接时只删链接、不动目标
+  （Rust 端行为，见 §0.2）。越界检查仍按完整解析做：最后一段是指向 root 外的链接（包括悬空链接）时照样拒绝。
+- `put_file` 会先建父目录（py:760–762）。全新上传时 `nstreams` 缺省或为 0 按 `auto_streams(size)` 分段
+  （同参考实现）；续传时以 sidecar 记的分段数为准（§4.6）。
 - `put_end` 可以带 `token`，不带时按 `path` 找最近一次 `put_file` 的令牌（Windows 上不区分大小写）。
   找到令牌后先等这个文件的 `put` 数据连接写完，再比对大小（§4.6）。
 - `get_begin` 目录模式：< 8 MiB 的文件进 `batch`（打包走一条批量流），其余进 `big`（逐个 `get_file`）。
   跳过以 `.` 开头的子目录。读不了的子目录照样列进 `dirs`，只是不进去；取不到大小的文件跳过，
   整个列举不因它们失败。目录链接（junction、符号链接）只登记进 `dirs`、不进去（见 §0.2），
-  悬空链接跳过。`batch` 超过 20000 条直接报错。传 `only` 时只保留 `batch` 里的这些 rel，`big` 置空。
+  悬空链接跳过。`batch` 超过 20000 条直接报错；这个上限在按 `only` 过滤**之前**查（py:830），
+  所以带 `only` 也绕不过去。传 `only` 时只保留 `batch` 里的这些 rel，`big` 置空。
 - `exec`：命令串**原样**交给系统 shell（Windows `cmd /C`，类 Unix `sh -c`），工作目录是会话 `cwd`。
   不能按 C 运行库的规则给参数加转义，否则带引号的命令（`dir "C:\Program Files"`）会被改坏。
-  输出的解码顺序见 §0.2。
+  输出的解码顺序见 §0.2。超时时杀掉子进程，回 `code:-1`；`out` 是超时之前已经产出的 stdout，
+  `err` 是 `TIMEOUT after <N>s` 紧接着原有的 stderr，中间没有换行（py:874–877）。
+  类 Unix 上子进程被信号终止时，`code` 是负的信号号（同 Python 的 `returncode`）。
+- `speed_begin` 的 `mb`、`exec` 的 `timeout` 写的是 `int(a.get(k) or 默认值)`（py:867、py:1005）：
+  缺省和显式的 0 都按默认值处理，不是「0 = 不限」。
 - `info.caps`（py:650）：`{platform:"win"|"x11"|"cli", desktop, screen, exec, clip, clip_write, msg,
   read_only, no_exec}`，均为 bool。后三个键和 `clip_write` 是 Rust 端新增的（见 §0.2），旧控制端忽略即可。
   取值同时反映平台能力和启动开关：`read_only`、`no_exec` 原样回显开关；`exec`、`clip_write`、`msg`
@@ -228,8 +247,9 @@ RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用
 - `split_ranges(size, k)`：`k' = clamp(k, 1, ceil(size / 8 MiB))`，按 `ceil(size / k')` 等分，
   返回 `[[off, len], ...]`。`size <= 0` 返回 `[[0, 0]]`。
 - `auto_streams(size)`（控制端选 `nstreams` 时用）：≥256 MiB → 6，≥64 MiB → 4，≥8 MiB → 2，否则 1。
-- 被控端在 `get_file`、`put_file` 的 `nstreams` 缺省或为 0 时也用 `auto_streams(size)`（Rust 端行为，
-  见 §0.2）；明确给了正数就用给的值，再经 `split_ranges` 夹到上限。
+- 被控端在 `get_file`、`put_file` 的 `nstreams` 缺省或为 0 时也用 `auto_streams(size)`。
+  `put_file` 全新上传时这一点与参考实现相同（py:789）；`get_file` 和「续传而 sidecar 没记分段数」
+  是 Rust 端的偏离（见 §0.2）。明确给了正数就用给的值，再经 `split_ranges` 夹到上限。
 
 ### 4.6 断点续传（py:734–783）
 
@@ -393,8 +413,8 @@ RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用
 
 | 文件 | 所有者 | 说明 |
 |---|---|---|
-| `server_cert.pem` + `server_key.pem` | 被控端 | 自签名证书。已有文件**必须原样复用**（常见为 RSA-2048 + PKCS#1 `RSA PRIVATE KEY`，py:362–365、py:384）；Rust 新生成用 ECDSA P-256 + PKCS#8 `PRIVATE KEY`（参 `DECISIONS` D6）。决定指纹和目标机 ID（§1.1） |
-| `known_hosts.json` | 控制端 | TOFU 指纹记录（py:74、py:1369） |
+| `server_cert.pem` + `server_key.pem` | 被控端 | 自签名证书。两个文件都在时**原样复用**（常见为 RSA-2048 + PKCS#1 `RSA PRIVATE KEY`，py:362–365、py:384）；Rust 新生成用 ECDSA P-256 + PKCS#8 `PRIVATE KEY`（参 `DECISIONS` D6）。决定指纹和目标机 ID（§1.1）。只缺一个文件时怎么办，两端不同，见 §0.2 |
+| `known_hosts.json` | 控制端 | TOFU 指纹记录（py:74、py:1369）。文件损坏时怎么办，两端不同，见 §0.2 |
 | `hosts.json` | GUI 控制端 | 主机簿；Windows 上密码用 DPAPI 加密（py:5188、py:6032） |
 | `menu.json` | CLI 菜单 | 上次的参数 |
 | `<目标>.lpart` | 被控端 | 断点续传 sidecar（§4.6） |
