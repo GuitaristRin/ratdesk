@@ -1,11 +1,12 @@
 //! 数据通道令牌表：32 字节随机 hex，TTL 120 s，每次使用续期（spec §5；py:518–541）。
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::desktop::DesktopShared;
+use crate::settle::PutSettle;
 
 pub const TOKEN_TTL: Duration = Duration::from_secs(120);
 
@@ -25,7 +26,10 @@ pub enum TokenRec {
         sidecar: PathBuf,
         size: u64,
         nstreams: u32,
-        done: Mutex<Vec<(u64, u64)>>,
+        /// 本次上传的分段；`put_end` 据此判断哪些段必须落地。
+        ranges: Vec<(u64, u64)>,
+        /// 已完成的分段和在途写入计数，数据连接与 `put_end` 共用。
+        settle: PutSettle,
     },
     Get {
         path: PathBuf,
@@ -77,9 +81,36 @@ impl Tokens {
         Some(rec)
     }
 
+    /// 按目标路径找最近续期、尚未过期的 `put` 令牌（`put_end` 没带 `token` 时用）。
+    pub fn find_put_by_path(&self, path: &Path, now: Duration) -> Option<Arc<TokenRec>> {
+        self.lock()
+            .iter()
+            .filter(|(_, (_, expires))| *expires > now)
+            .filter(|(_, (rec, _))| match rec.as_ref() {
+                TokenRec::Put { path: found, .. } => same_path(found, path),
+                _ => false,
+            })
+            .map(|(_, (rec, expires))| (*expires, rec.clone()))
+            .max_by_key(|(expires, _)| *expires)
+            .map(|(_, rec)| rec)
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, (Arc<TokenRec>, Duration)>> {
         self.map
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// 没设 `--root` 时路径只做词法规范化，大小写还是控制端发来的写法；
+/// 参考实现在 Windows 上用 `os.path.normcase` 比较，这里同样不区分大小写。
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
     }
 }

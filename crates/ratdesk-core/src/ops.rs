@@ -16,6 +16,7 @@ use crate::platform::PlatformError;
 use crate::resume::{Sidecar, sidecar_path};
 use crate::server::ServerCtx;
 use crate::session::{Session, safe_join};
+use crate::settle::PutSettle;
 use crate::tokens::{BatchStats, TokenRec};
 
 /// `--no-exec` 时拒绝的操作（spec §4.4 门控 NX；py:1184）。
@@ -161,39 +162,28 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         ctx.fs.create_dir_all(parent)?;
     }
     let sidecar = sidecar_path(&path);
-    let mut resume = false;
-    let mut done = Vec::new();
-    let mut k = 0u32;
-
-    if ctx.fs.metadata(&sidecar).is_ok()
-        && let Ok(text) = ctx.fs.read_to_string(&sidecar)
-        && let Ok(meta) = serde_json::from_str::<Sidecar>(&text)
-        && meta.size == size
-        && ctx.fs.metadata(&path).is_ok()
-    {
-        resume = true;
-        done = meta.done;
-        k = meta
-            .nstreams
-            .unwrap_or_else(|| arg_u32(args, "nstreams", 1));
-    }
-
-    if resume {
-        if k == 0 {
-            k = arg_u32(args, "nstreams", 1).max(1);
-        }
-    } else {
-        ctx.fs.create_truncate(&path)?;
-        if ctx.fs.metadata(&sidecar).is_ok() {
-            ctx.fs.remove_all(&sidecar)?;
-        }
-        let requested = arg_u32(args, "nstreams", 0);
-        k = if requested == 0 {
+    // `nstreams` 缺省或为 0 时自动分段；控制端指定了就用它的值。
+    let requested = arg_u32(args, "nstreams", 0);
+    let auto = || {
+        if requested == 0 {
             auto_streams(size)
         } else {
             requested
-        };
-    }
+        }
+    };
+
+    let (resume, k, done) = match read_sidecar(ctx, &sidecar, &path, size) {
+        // 续传沿用 sidecar 记录的分段数，保证和已完成的分段对得上。
+        Some(meta) => (true, meta.nstreams.unwrap_or_else(auto), meta.done),
+        None => {
+            // 全新传输：清空旧文件与旧进度。
+            ctx.fs.create_truncate(&path)?;
+            if ctx.fs.symlink_metadata(&sidecar).is_ok() {
+                ctx.fs.remove_all(&sidecar)?;
+            }
+            (false, auto(), Vec::new())
+        }
+    };
 
     let ranges = split_ranges(size, k);
     let token = ctx.tokens.issue(
@@ -202,7 +192,8 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
             sidecar,
             size,
             nstreams: k,
-            done: Mutex::new(done.clone()),
+            ranges: ranges.clone(),
+            settle: PutSettle::with_done(done.clone()),
         },
         ctx.clock.now(),
     );
@@ -215,9 +206,27 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
     Ok(out)
 }
 
+/// 读得出、大小一致且目标文件还在，才允许续传。
+fn read_sidecar(ctx: &ServerCtx, sidecar: &Path, path: &Path, size: u64) -> Option<Sidecar> {
+    let text = ctx.fs.read_to_string(sidecar).ok()?;
+    let meta = serde_json::from_str::<Sidecar>(&text).ok()?;
+    let usable = meta.size == size && ctx.fs.metadata(path).is_ok();
+    usable.then_some(meta)
+}
+
 fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
     let expect = arg_u64(args, "size", 0);
+    let token = arg_str(args, "token", "");
+    let rec = if token.is_empty() {
+        ctx.tokens.find_put_by_path(&path, ctx.clock.now())
+    } else {
+        ctx.tokens.get(&token, ctx.clock.now())
+    };
+    // 并发的 put 数据连接可能还没写完：等它们落地再比对大小，否则会把传完的文件误判为失败。
+    if let Some(TokenRec::Put { ranges, settle, .. }) = rec.as_deref() {
+        settle.wait_settled(ranges);
+    }
     let actual = ctx
         .fs
         .metadata(&path)
@@ -225,8 +234,10 @@ fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpR
         .unwrap_or(-1);
     if actual == expect as i64 {
         let sidecar = sidecar_path(&path);
-        if ctx.fs.metadata(&sidecar).is_ok() {
-            ctx.fs.remove_all(&sidecar)?;
+        if ctx.fs.symlink_metadata(&sidecar).is_ok()
+            && let Err(error) = ctx.fs.remove_all(&sidecar)
+        {
+            eprintln!("清理 {} 失败: {error}", sidecar.display());
         }
     }
     let mut out = ok();
@@ -344,7 +355,13 @@ fn op_get_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
     if meta.is_dir {
         return Err(OpError::Msg(format!("不是文件: {}", path.display())));
     }
-    let nstreams = arg_u32(args, "nstreams", 1).max(1);
+    // `nstreams` 缺省或为 0 时自动分段（参考实现在这里固定用 1 段，大文件下载只有一路连接）。
+    let requested = arg_u32(args, "nstreams", 0);
+    let nstreams = if requested == 0 {
+        auto_streams(meta.len)
+    } else {
+        requested
+    };
     let ranges = split_ranges(meta.len, nstreams);
     let token = ctx.tokens.issue(TokenRec::Get { path }, ctx.clock.now());
     let mut out = ok();

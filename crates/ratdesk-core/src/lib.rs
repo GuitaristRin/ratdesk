@@ -21,4 +21,5 @@ pub mod platform;
 pub mod resume;
 pub mod server;
 pub mod session;
+pub mod settle;
 pub mod tokens;

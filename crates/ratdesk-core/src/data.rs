@@ -2,13 +2,16 @@
 //! 桌面两条连接转交 [`crate::desktop`]。
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use ratdesk_proto::batch;
 use ratdesk_proto::msg::DataHello;
 use ratdesk_proto::wire;
 use serde_json::{Map, Value};
 
+use crate::fs::Fs;
 use crate::resume::Sidecar;
 use crate::server::{Conn, ServerCtx};
 use crate::session::safe_join;
@@ -16,9 +19,15 @@ use crate::tokens::TokenRec;
 
 /// 文件读写的分块大小（py:64 `CHUNK`）。
 pub const CHUNK: usize = 4 * 1024 * 1024;
+/// 数据连接的读写超时（spec §4.2；py:1015）。握手期的 30s 对慢链路上的文件段来说太短。
+pub const DATA_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// 处理一条数据连接。`hello` 是已读出的首条消息。令牌无效时直接返回（调用方关闭连接，不回应）。
 pub fn handle(ctx: &ServerCtx, conn: &mut dyn Conn, peer: &str, hello: DataHello) {
+    if let Err(error) = conn.set_timeout(Some(DATA_TIMEOUT)) {
+        eprintln!("数据连接 {peer} 设置超时失败: {error}");
+        return;
+    }
     let Some(rec) = ctx.tokens.get(&hello.token, ctx.clock.now()) else {
         return;
     };
@@ -39,34 +48,37 @@ fn handle_inner(
             sidecar,
             size,
             nstreams,
-            done,
+            settle,
+            ..
         } => {
             let offset = hello.offset.unwrap_or(0);
             let length = hello.length.unwrap_or(0);
-            let mut file = ctx.fs.open_rw(path)?;
-            file.seek(SeekFrom::Start(offset))?;
-            let copied = io::copy(&mut (&mut *conn).take(length), &mut *file)?;
-            if copied != length {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "文件段传输中断",
-                ));
-            }
-            if length > 0 {
-                let mut done = lock(done);
-                let segment = (offset, length);
-                if !done.contains(&segment) {
-                    done.push(segment);
+            settle.enter();
+            let result = write_segment(ctx.fs.as_ref(), conn, path, offset, length);
+            // 完整收到的分段才登记；无论成败都要结束在途计数，否则 put_end 会白等到上限。
+            let complete = result.is_ok() && length > 0;
+            settle.leave(complete.then_some((offset, length)), |done| {
+                if !complete {
+                    return;
                 }
                 let meta = Sidecar {
                     size: *size,
                     nstreams: Some(*nstreams),
-                    done: done.clone(),
+                    done: done.to_vec(),
                 };
-                let text = serde_json::to_string(&meta).map_err(io::Error::other)?;
-                ctx.fs.write_string(sidecar, &text)?;
-            }
-            Ok(())
+                let text = match serde_json::to_string(&meta) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        eprintln!("{}.lpart 序列化失败: {error}", path.display());
+                        return;
+                    }
+                };
+                // 写 sidecar 失败不影响已落盘的数据（参考实现同样只记日志）。
+                if let Err(error) = ctx.fs.write_string(sidecar, &text) {
+                    eprintln!("写 {} 失败: {error}", sidecar.display());
+                }
+            });
+            result
         }
         TokenRec::Get { path } => {
             let offset = hello.offset.unwrap_or(0);
@@ -170,6 +182,26 @@ fn send_ok(conn: &mut dyn Conn, files: u64, bytes: u64) -> io::Result<()> {
     out.insert("files".into(), files.into());
     out.insert("bytes".into(), bytes.into());
     wire::write_json(conn, &out).map_err(proto_io)
+}
+
+/// 把连接上接下来的 `length` 个字节写到文件 `offset` 处。
+fn write_segment(
+    fs: &dyn Fs,
+    conn: &mut dyn Conn,
+    path: &Path,
+    offset: u64,
+    length: u64,
+) -> io::Result<()> {
+    let mut file = fs.open_rw(path)?;
+    file.seek(SeekFrom::Start(offset))?;
+    let copied = io::copy(&mut (&mut *conn).take(length), &mut *file)?;
+    if copied != length {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "文件段传输中断",
+        ));
+    }
+    Ok(())
 }
 
 fn proto_io(error: ratdesk_proto::ProtoError) -> io::Error {

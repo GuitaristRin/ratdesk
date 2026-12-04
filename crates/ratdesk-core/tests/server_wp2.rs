@@ -7,11 +7,13 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use ratdesk_core::clock::Clock;
+use ratdesk_core::data::DATA_TIMEOUT;
 use ratdesk_core::desktop::DesktopRegistry;
 use ratdesk_core::fs::{Fs, Meta, ReadSeek, WriteSeek};
 use ratdesk_core::lockout::Lockout;
@@ -25,6 +27,8 @@ use serde_json::{Map, Value, json};
 const READ_DEADLINE: Duration = Duration::from_secs(10);
 /// 等服务端线程退出、等测试钩子信号的上限。
 const THREAD_DEADLINE: Duration = Duration::from_secs(10);
+/// 「断定服务端不会回包」的观察窗口：实测服务端回一条回包远快于这个数。
+const SILENCE_WINDOW: Duration = Duration::from_millis(500);
 /// 解析链接的最大层数，超过按循环处理（真实文件系统同样报错而不是无限递归）。
 const MAX_LINK_HOPS: usize = 32;
 
@@ -93,6 +97,7 @@ impl System for TestSystem {
 /// 写入跟随链接落到目标上，悬空链接读取时是「不存在」。
 struct MemFs {
     state: Arc<Mutex<MemState>>,
+    hook: Mutex<Option<OpenHook>>,
 }
 
 #[derive(Default)]
@@ -109,6 +114,14 @@ struct MemEntry {
     mtime: i64,
 }
 
+/// 测试钩子：对 `path` 的 `open_rw` 先发 `opened`，等到 `release` 上收到消息才继续。
+#[derive(Clone)]
+struct OpenHook {
+    path: PathBuf,
+    opened: Sender<()>,
+    release: Arc<Mutex<Receiver<()>>>,
+}
+
 /// 不跟随链接时链接自身的元数据。
 const LINK_META: Meta = Meta {
     is_dir: false,
@@ -121,6 +134,7 @@ impl MemFs {
     fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(MemState::default())),
+            hook: Mutex::new(None),
         }
     }
 
@@ -159,6 +173,15 @@ impl MemFs {
         lock(&self.state)
             .unreadable
             .insert(path.as_ref().to_path_buf());
+    }
+
+    /// 见 [`OpenHook`]。
+    fn hold_open(&self, path: impl AsRef<Path>, opened: Sender<()>, release: Receiver<()>) {
+        *lock(&self.hook) = Some(OpenHook {
+            path: path.as_ref().to_path_buf(),
+            opened,
+            release: Arc::new(Mutex::new(release)),
+        });
     }
 
     fn entry(&self, path: &Path) -> Option<MemEntry> {
@@ -331,6 +354,13 @@ impl Fs for MemFs {
             }
             real
         };
+        let hook = lock(&self.hook).clone();
+        if let Some(hook) = hook.filter(|hook| hook.path == p) {
+            let _ = hook.opened.send(());
+            lock(&hook.release)
+                .recv_timeout(THREAD_DEADLINE)
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "测试没有放行 open_rw"))?;
+        }
         Ok(Box::new(MemFile {
             state: self.state.clone(),
             path: real,
@@ -443,6 +473,8 @@ struct Pipe {
 struct Duplex {
     reader: Arc<(Mutex<Pipe>, Condvar)>,
     writer: Arc<(Mutex<Pipe>, Condvar)>,
+    /// 两端调用过的 `set_timeout`，按调用顺序记录。
+    timeouts: Arc<Mutex<Vec<Option<Duration>>>>,
 }
 
 fn duplex() -> (Duplex, Duplex) {
@@ -457,14 +489,17 @@ fn duplex() -> (Duplex, Duplex) {
     };
     let a = pipe();
     let b = pipe();
+    let timeouts = Arc::new(Mutex::new(Vec::new()));
     (
         Duplex {
             reader: a.clone(),
             writer: b.clone(),
+            timeouts: timeouts.clone(),
         },
         Duplex {
             reader: b,
             writer: a,
+            timeouts,
         },
     )
 }
@@ -514,6 +549,10 @@ impl Duplex {
     fn peer_end(&self) -> PeerEnd {
         PeerEnd(self.reader.clone())
     }
+
+    fn timeouts(&self) -> Vec<Option<Duration>> {
+        lock(&self.timeouts).clone()
+    }
 }
 
 impl Read for Duplex {
@@ -542,7 +581,8 @@ impl Drop for Duplex {
 }
 
 impl Conn for Duplex {
-    fn set_timeout(&mut self, _d: Option<Duration>) -> io::Result<()> {
+    fn set_timeout(&mut self, d: Option<Duration>) -> io::Result<()> {
+        lock(&self.timeouts).push(d);
         Ok(())
     }
 }
@@ -785,18 +825,136 @@ fn put_get_and_resume() {
     let mut c = Connector::new(ctx.clone());
     c.auth("pw");
 
+    // 9 MiB：按 8 MiB 的粒度能分出 2 段，断点续传才有「只传了一半」可言。
     let path = "big.bin";
     let target = root.join(path);
+    let size = 9 * 1024 * 1024u64;
+    let content: Vec<u8> = (0..size).map(|index| (index % 251) as u8).collect();
+    let put = c.call(
+        "put_file",
+        json!({"path": path, "size": size, "nstreams": 2}),
+    );
+    assert_eq!(put["ok"], true);
+    let token = put["token"].as_str().unwrap();
+    let ranges = put["ranges"].as_array().unwrap().clone();
+    assert_eq!(ranges.len(), 2);
+    let range_of = |range: &Value| (range[0].as_u64().unwrap(), range[1].as_u64().unwrap());
+
+    // 第一段传完，第二段没传（连接断了）：被控端应记下已完成的分段。
+    let (offset, len) = range_of(&ranges[0]);
+    let mut conn = DataConn::start(
+        &ctx,
+        json!({"token": token, "offset": offset, "length": len}),
+    );
+    conn.client
+        .write_all(&content[offset as usize..(offset + len) as usize])
+        .unwrap();
+    conn.finish();
+    let sidecar = root.join("big.bin.lpart");
+    let (second_offset, second_len) = range_of(&ranges[1]);
+
+    // 重新发起：命中断点，只补第二段。
+    let resumed = c.call(
+        "put_file",
+        json!({"path": path, "size": size, "nstreams": 2}),
+    );
+    assert_eq!(resumed["resume"], true);
+    assert_eq!(resumed["done"], json!([[offset, len]]));
+    assert_eq!(resumed["ranges"], Value::Array(ranges.clone()));
+    let token = resumed["token"].as_str().unwrap();
+    let mut conn = DataConn::start(
+        &ctx,
+        json!({"token": token, "offset": second_offset, "length": second_len}),
+    );
+    conn.client
+        .write_all(&content[second_offset as usize..(second_offset + second_len) as usize])
+        .unwrap();
+    conn.finish();
+    let end = c.call("put_end", json!({"path": path, "size": size}));
+    assert_eq!(end["size"], size);
+    assert_eq!(file_content(&fs, &target), content);
+    // 传完之后断点信息要清掉。
+    assert!(fs.entry(&sidecar).is_none());
+
+    // 下载：分两段取回来，拼起来与原文件一致。
+    let get = c.call("get_file", json!({"path": path, "nstreams": 2}));
+    let token = get["token"].as_str().unwrap();
+    assert_eq!(get["ranges"], Value::Array(ranges.clone()));
+    let mut got = vec![0u8; size as usize];
+    for range in &ranges {
+        let (offset, len) = range_of(range);
+        let mut conn = DataConn::start(
+            &ctx,
+            json!({"token": token, "offset": offset, "length": len}),
+        );
+        conn.client
+            .read_exact(&mut got[offset as usize..(offset + len) as usize])
+            .unwrap();
+        conn.finish();
+    }
+    assert_eq!(got, content);
+    c.bye();
+}
+
+#[test]
+fn resume_keeps_the_stream_count_recorded_in_the_sidecar() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let size = 9 * 1024 * 1024u64; // 能分成 2 段
+    fs.file(root.join("big.bin"), vec![0u8; size as usize]);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 写入给定的断点文件后重新发起上传（控制端要 `nstreams` 路），返回服务端给的分段数。
+    let range_count = |c: &mut Connector, sidecar: &str, nstreams: u64| {
+        fs.file(root.join("big.bin.lpart"), sidecar.as_bytes().to_vec());
+        let put = c.call(
+            "put_file",
+            json!({"path": "big.bin", "size": size, "nstreams": nstreams}),
+        );
+        assert_eq!(put["resume"], true, "{put:?}");
+        put["ranges"].as_array().unwrap().len()
+    };
+    // 已完成的分段是按上次的分段边界记的：续传沿用 sidecar 里的分段数，不用控制端这次要的 2 路。
+    assert_eq!(
+        range_count(&mut c, r#"{"size": 9437184, "nstreams": 1, "done": []}"#, 2),
+        1
+    );
+    // sidecar 没记分段数时才用控制端这次给的值。
+    assert_eq!(
+        range_count(
+            &mut c,
+            r#"{"size": 9437184, "nstreams": null, "done": []}"#,
+            2
+        ),
+        2
+    );
+    c.bye();
+}
+
+#[test]
+fn put_end_waits_for_in_flight_segments() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let (opened_tx, opened_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let target = root.join("big.bin");
+    fs.hold_open(&target, opened_tx, release_rx);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
     let content = b"0123456789";
     let put = c.call(
         "put_file",
-        json!({"path": path, "size": content.len(), "nstreams": 2}),
+        json!({"path": "big.bin", "size": content.len(), "nstreams": 2}),
     );
-    assert_eq!(put["ok"], true);
-    let token = put["token"].as_str().unwrap().to_owned();
-    let ranges = put["ranges"].as_array().unwrap().clone();
+    let token = put["token"].as_str().unwrap();
     let mut conns = Vec::new();
-    for range in ranges {
+    for range in put["ranges"].as_array().unwrap() {
         let offset = range[0].as_u64().unwrap();
         let len = range[1].as_u64().unwrap();
         let chunk = &content[offset as usize..(offset + len) as usize];
@@ -807,45 +965,36 @@ fn put_get_and_resume() {
         conn.client.write_all(chunk).unwrap();
         conns.push(conn);
     }
+    // 两条数据连接都已进入写入流程（在途计数为 2），但都卡在打开文件这一步，一个字节都还没落盘。
+    for _ in 0..conns.len() {
+        match opened_rx.recv_timeout(THREAD_DEADLINE) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Timeout) => {
+                panic!("数据连接 {THREAD_DEADLINE:?} 内没有打开目标文件")
+            }
+            Err(RecvTimeoutError::Disconnected) => panic!("数据连接在打开目标文件之前就结束了"),
+        }
+    }
+
+    // 控制端此时就可以发 put_end（内核发送缓冲一空它就会发）：数据没落盘之前服务端不能回包。
+    c.send(&json!({"op": "put_end", "path": "big.bin", "size": content.len()}));
+    let mut byte = [0u8; 1];
+    match c.client.read_within(&mut byte, SILENCE_WINDOW) {
+        Err(error) if error.kind() == io::ErrorKind::TimedOut => {}
+        Err(error) => panic!("观察 put_end 回包时读失败: {error}"),
+        Ok(_) => panic!("数据还在途，put_end 不该先回包"),
+    }
+
+    release_tx.send(()).unwrap();
+    release_tx.send(()).unwrap();
     for conn in conns {
         conn.finish();
     }
+    let end = c.recv_json();
+    assert_eq!(end["ok"], true);
+    assert_eq!(end["size"], content.len());
+    assert_eq!(end["expect"], content.len());
     assert_eq!(file_content(&fs, &target), content);
-    assert_eq!(
-        c.call("put_end", json!({"path": path, "size": content.len()}))["ok"],
-        true
-    );
-
-    let get = c.call("get_file", json!({"path": path, "nstreams": 1}));
-    let token = get["token"].as_str().unwrap();
-    let mut conn = DataConn::start(
-        &ctx,
-        json!({"token": token, "offset": 0, "length": content.len()}),
-    );
-    let mut got = vec![0u8; content.len()];
-    conn.client.read_exact(&mut got).unwrap();
-    conn.finish();
-    assert_eq!(got, content);
-
-    let sidecar = root.join("big.bin.lpart");
-    fs.file(
-        &sidecar,
-        br#"{"size":10,"nstreams":2,"done":[[0,5]]}"#.to_vec(),
-    );
-    let resumed = c.call(
-        "put_file",
-        json!({"path": path, "size": content.len(), "nstreams": 2}),
-    );
-    assert_eq!(resumed["resume"], true);
-    assert_eq!(resumed["done"], json!([[0, 5]]));
-    let token = resumed["token"].as_str().unwrap();
-    let mut conn = DataConn::start(&ctx, json!({"token": token, "offset": 5, "length": 5}));
-    conn.client.write_all(b"56789").unwrap();
-    conn.finish();
-    assert_eq!(
-        c.call("put_end", json!({"path": path, "size": content.len()}))["ok"],
-        true
-    );
     c.bye();
 }
 
@@ -919,6 +1068,9 @@ fn speed_and_gates() {
     let mut got = vec![0u8; 1024 * 1024];
     conn.client.read_exact(&mut got).unwrap();
     let response = conn.recv_json();
+    // 数据连接的读写超时是 600s：握手期的 30s 对慢链路上的大文件段来说太短。
+    assert_eq!(conn.client.timeouts().last(), Some(&Some(DATA_TIMEOUT)));
+    assert_eq!(DATA_TIMEOUT, Duration::from_secs(600));
     conn.finish();
     assert_eq!(response["ok"], true);
     assert_eq!(response["bytes"], 1024 * 1024);
@@ -1013,6 +1165,42 @@ fn cd_without_root_is_normalized() {
     let same = c.call("cd", json!({"path": "./sub/.."}));
     assert_eq!(cwd(&same), base.to_string_lossy());
     assert_eq!(cwd(&c.call("pwd", json!({}))), base.to_string_lossy());
+    c.bye();
+}
+
+#[test]
+fn stream_count_falls_back_to_auto_when_zero() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let size: u64 = 9 * 1024 * 1024; // 8 MiB 以上：自动分 2 段
+    fs.file(root.join("big.bin"), vec![0u8; size as usize]);
+    let ctx = make_ctx(fs, "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let check = |response: &Map<String, Value>| {
+        let ranges = response["ranges"].as_array().unwrap();
+        assert_eq!(ranges.len(), 2, "{response:?}");
+        let mut offset = 0u64;
+        for range in ranges {
+            assert_eq!(range[0].as_u64().unwrap(), offset);
+            offset += range[1].as_u64().unwrap();
+        }
+        assert_eq!(offset, size);
+    };
+    // 没给 nstreams（或给 0）时按文件大小自动分段，大文件不再只有一路连接。
+    check(&c.call("get_file", json!({"path": "big.bin"})));
+    check(&c.call("get_file", json!({"path": "big.bin", "nstreams": 0})));
+    check(&c.call("put_file", json!({"path": "upload.bin", "size": size})));
+    // 明确给了分段数就按给的来。
+    assert_eq!(
+        c.call("get_file", json!({"path": "big.bin", "nstreams": 1}))["ranges"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
     c.bye();
 }
 
