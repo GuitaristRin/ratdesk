@@ -144,21 +144,22 @@ fn op_mkdirs(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpRe
 
 fn op_del(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
-    match ctx.fs.metadata(&path) {
-        Ok(_) => {
-            ctx.fs.remove_all(&path)?;
-            Ok(ok())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            Err(OpError::Msg(format!("不存在: {}", path.display())))
-        }
-        Err(e) => Err(e.into()),
+    // 存在性按跟随链接判断：悬空链接算不存在（与参考实现的 os.path.exists 一致）。
+    if ctx.fs.metadata(&path).is_err() {
+        return Err(OpError::Msg(format!("不存在: {}", path.display())));
     }
+    // 路径本身是链接时只删链接，不动目标内容。
+    ctx.fs.remove_all(&path)?;
+    Ok(ok())
 }
 
 fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let path = resolve(ctx, sess, &arg_str(args, "path", ""))?;
     let size = arg_u64(args, "size", 0);
+    // 参考实现会先建父目录（py:760-762）：上传到还不存在的目录不应失败。
+    if let Some(parent) = path.parent() {
+        ctx.fs.create_dir_all(parent)?;
+    }
     let sidecar = sidecar_path(&path);
     let mut resume = false;
     let mut done = Vec::new();
@@ -257,7 +258,7 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
         &mut batch,
         &mut big,
         &mut total,
-    )?;
+    );
 
     if let Some(only) = args.get("only").and_then(Value::as_array) {
         let only: HashSet<&str> = only.iter().filter_map(Value::as_str).collect();
@@ -486,6 +487,11 @@ fn op_speed_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
     Ok(out)
 }
 
+/// 列出 `root` 下的目录、小文件和大文件（`get_begin` 的目录模式）。
+///
+/// 与参考实现的 `os.walk` 对齐：读不了的子目录和取不到大小的文件直接跳过，不让整个列举失败；
+/// 以 `.` 开头的子目录不进。目录链接（符号链接、junction）只登记进 `dirs`、不进去——
+/// 参考实现在 Windows 上会跟着 junction 一路递归，遇到指向自己的 junction 要到路径超长才停。
 fn walk(
     fs: &dyn Fs,
     root: &Path,
@@ -494,27 +500,50 @@ fn walk(
     batch: &mut Vec<(String, u64)>,
     big: &mut Vec<(String, u64)>,
     total: &mut u64,
-) -> io::Result<()> {
-    for (name, meta) in fs.read_dir(dir)? {
+) {
+    let entries = match fs.read_dir(dir) {
+        Ok(entries) => entries,
+        Err(_) => return,
+    };
+    for (name, meta) in entries {
         let path = dir.join(&name);
         let rel = rel_string(root, &path);
-        if meta.is_dir {
+        if meta.is_link {
+            // 链接按目标归类：目标取不到（悬空链接、无权限）就跳过，同 os.path.getsize 失败。
+            match fs.metadata(&path) {
+                Ok(target) if target.is_dir => {
+                    if !name.starts_with('.') {
+                        dirs.push(rel);
+                    }
+                }
+                Ok(target) => add_file(&rel, target.len, batch, big, total),
+                Err(_) => {}
+            }
+        } else if meta.is_dir {
             if name.starts_with('.') {
                 continue;
             }
             dirs.push(rel);
-            walk(fs, root, &path, dirs, batch, big, total)?;
+            walk(fs, root, &path, dirs, batch, big, total);
         } else {
-            let size = meta.len;
-            if size < BATCH_SMALL_MAX {
-                batch.push((rel, size));
-            } else {
-                big.push((rel, size));
-            }
-            *total += size;
+            add_file(&rel, meta.len, batch, big, total);
         }
     }
-    Ok(())
+}
+
+fn add_file(
+    rel: &str,
+    size: u64,
+    batch: &mut Vec<(String, u64)>,
+    big: &mut Vec<(String, u64)>,
+    total: &mut u64,
+) {
+    if size < BATCH_SMALL_MAX {
+        batch.push((rel.to_owned(), size));
+    } else {
+        big.push((rel.to_owned(), size));
+    }
+    *total += size;
 }
 
 fn rel_string(root: &Path, path: &Path) -> String {

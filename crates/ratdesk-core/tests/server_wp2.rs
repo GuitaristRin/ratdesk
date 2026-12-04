@@ -1,12 +1,15 @@
 //! WP2 契约：用内存 Conn / Fs 跑认证、控制操作、数据连接、门控与 root 越界。
+//!
+//! 等待规则：内存连接上的每一次读都有截止时间（[`READ_DEADLINE`]），服务端不回包时测试会带着上下文失败；
+//! join 服务端线程之前先有界地等它关闭连接（[`PeerEnd::wait_closed`]），不会挂在 join 上。
 #![allow(clippy::unwrap_used)]
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratdesk_core::clock::Clock;
 use ratdesk_core::desktop::DesktopRegistry;
@@ -17,6 +20,13 @@ use ratdesk_core::server::{Conn, ServerConfig, ServerCtx, handle_connection};
 use ratdesk_core::tokens::Tokens;
 use ratdesk_proto::{auth, hex, wire};
 use serde_json::{Map, Value, json};
+
+/// 单次读等待对端数据的上限。
+const READ_DEADLINE: Duration = Duration::from_secs(10);
+/// 等服务端线程退出、等测试钩子信号的上限。
+const THREAD_DEADLINE: Duration = Duration::from_secs(10);
+/// 解析链接的最大层数，超过按循环处理（真实文件系统同样报错而不是无限递归）。
+const MAX_LINK_HOPS: usize = 32;
 
 fn base() -> PathBuf {
     if cfg!(windows) {
@@ -30,6 +40,10 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn not_found() -> io::Error {
+    io::Error::new(io::ErrorKind::NotFound, "不存在")
 }
 
 struct FakeClock(Mutex<Duration>);
@@ -75,6 +89,8 @@ impl System for TestSystem {
     }
 }
 
+/// 内存文件系统。路径中间和末尾的链接都逐段解析，行为对齐真实文件系统：
+/// 写入跟随链接落到目标上，悬空链接读取时是「不存在」。
 struct MemFs {
     state: Arc<Mutex<MemState>>,
 }
@@ -83,6 +99,7 @@ struct MemFs {
 struct MemState {
     entries: HashMap<PathBuf, MemEntry>,
     links: HashMap<PathBuf, PathBuf>,
+    unreadable: HashSet<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -91,6 +108,14 @@ struct MemEntry {
     data: Vec<u8>,
     mtime: i64,
 }
+
+/// 不跟随链接时链接自身的元数据。
+const LINK_META: Meta = Meta {
+    is_dir: false,
+    len: 0,
+    mtime: 0,
+    is_link: true,
+};
 
 impl MemFs {
     fn new() -> Self {
@@ -129,53 +154,120 @@ impl MemFs {
             .links
             .insert(path.as_ref().to_path_buf(), target.as_ref().to_path_buf());
     }
+
+    fn mark_unreadable(&self, path: impl AsRef<Path>) {
+        lock(&self.state)
+            .unreadable
+            .insert(path.as_ref().to_path_buf());
+    }
+
+    fn entry(&self, path: &Path) -> Option<MemEntry> {
+        lock(&self.state).entries.get(path).cloned()
+    }
+}
+
+/// 逐段解析 `path` 里的链接；`follow_last` 为假时最后一段不跟随。
+/// 每遇到一个链接就换成目标重新解析，所以目标路径里的链接也会被解掉。
+fn follow(state: &MemState, path: &Path, follow_last: bool, hops: usize) -> io::Result<PathBuf> {
+    let mut current = PathBuf::new();
+    let components: Vec<Component> = path.components().collect();
+    for (index, component) in components.iter().enumerate() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => current.push(component.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                current.pop();
+            }
+            Component::Normal(name) => current.push(name),
+        }
+        if index + 1 == components.len() && !follow_last {
+            break;
+        }
+        if let Some(target) = state.links.get(&current).cloned() {
+            if hops >= MAX_LINK_HOPS {
+                return Err(io::Error::other("符号链接层数过多"));
+            }
+            let parent = current.parent().map(Path::to_path_buf).unwrap_or_default();
+            let target = if target.is_absolute() {
+                target
+            } else {
+                parent.join(target)
+            };
+            current = follow(state, &target, true, hops + 1)?;
+        }
+    }
+    Ok(current)
+}
+
+fn entry_meta(state: &MemState, path: &Path) -> io::Result<Meta> {
+    let entry = state.entries.get(path).ok_or_else(not_found)?;
+    Ok(Meta {
+        is_dir: entry.dir,
+        len: if entry.dir {
+            0
+        } else {
+            entry.data.len() as u64
+        },
+        mtime: entry.mtime,
+        is_link: false,
+    })
+}
+
+fn name_of(path: &Path) -> String {
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 impl Fs for MemFs {
     fn metadata(&self, p: &Path) -> io::Result<Meta> {
         let state = lock(&self.state);
-        if let Some(entry) = state.entries.get(p) {
-            return Ok(Meta {
-                is_dir: entry.dir,
-                len: if entry.dir {
-                    0
-                } else {
-                    entry.data.len() as u64
-                },
-                mtime: entry.mtime,
-            });
+        let real = follow(&state, p, true, 0)?;
+        entry_meta(&state, &real)
+    }
+
+    fn symlink_metadata(&self, p: &Path) -> io::Result<Meta> {
+        let state = lock(&self.state);
+        let real = follow(&state, p, false, 0)?;
+        if state.links.contains_key(&real) {
+            return Ok(LINK_META);
         }
-        if state.links.contains_key(p) {
-            return Ok(Meta {
-                is_dir: false,
-                len: 0,
-                mtime: 0,
-            });
-        }
-        Err(io::Error::new(io::ErrorKind::NotFound, "不存在"))
+        entry_meta(&state, &real)
     }
 
     fn read_dir(&self, p: &Path) -> io::Result<Vec<(String, Meta)>> {
         let state = lock(&self.state);
+        let dir = follow(&state, p, true, 0)?;
+        if state.unreadable.contains(&dir) {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "不可读"));
+        }
+        if !state.entries.get(&dir).is_some_and(|entry| entry.dir) {
+            return Err(io::Error::other("不是目录"));
+        }
         let mut out = Vec::new();
-        for (path, entry) in &state.entries {
-            if path.parent() != Some(p) || path == p {
-                continue;
-            }
-            let name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+        for (path, _) in state
+            .entries
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(dir.as_path()))
+        {
+            out.push((name_of(path), entry_meta(&state, path)?));
+        }
+        for (path, target) in state
+            .links
+            .iter()
+            .filter(|(path, _)| path.parent() == Some(dir.as_path()))
+        {
+            // 真实实现在 Windows 上把指向目录的链接（junction）也列成目录；类 Unix 上链接就是链接。
+            #[cfg(windows)]
+            let is_dir = matches!(follow(&state, target, true, 0),
+                Ok(real) if state.entries.get(&real).is_some_and(|entry| entry.dir));
+            #[cfg(not(windows))]
+            let is_dir = false;
             out.push((
-                name,
+                name_of(path),
                 Meta {
-                    is_dir: entry.dir,
-                    len: if entry.dir {
-                        0
-                    } else {
-                        entry.data.len() as u64
-                    },
-                    mtime: entry.mtime,
+                    is_dir,
+                    ..LINK_META
                 },
             ));
         }
@@ -197,53 +289,60 @@ impl Fs for MemFs {
     }
 
     fn remove_all(&self, p: &Path) -> io::Result<()> {
+        // 只解析到最后一段之前：删的是链接本身，不是它的目标。
         let mut state = lock(&self.state);
-        let existed = state.entries.remove(p).is_some();
-        state.links.remove(p);
-        let prefix = p.to_path_buf();
-        state.entries.retain(|path, _| !path.starts_with(&prefix));
-        if existed {
-            Ok(())
-        } else {
-            Err(io::Error::new(io::ErrorKind::NotFound, "不存在"))
-        }
+        let real = follow(&state, p, false, 0)?;
+        let existed = state.entries.remove(&real).is_some() | state.links.remove(&real).is_some();
+        state.entries.retain(|path, _| !path.starts_with(&real));
+        state.links.retain(|path, _| !path.starts_with(&real));
+        state.unreadable.remove(&real);
+        existed.then_some(()).ok_or_else(not_found)
     }
 
     fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
         let state = lock(&self.state);
-        let mut current = lexical(p);
-        for _ in 0..32 {
-            let Some(target) = state.links.get(&current).cloned() else {
-                break;
-            };
-            current = lexical(&target);
+        let real = follow(&state, p, true, 0)?;
+        if state.entries.contains_key(&real) || state.links.contains_key(&real) {
+            Ok(real)
+        } else {
+            Err(not_found())
         }
-        Ok(current)
+    }
+
+    fn read_link(&self, p: &Path) -> io::Result<PathBuf> {
+        let state = lock(&self.state);
+        let real = follow(&state, p, false, 0)?;
+        state.links.get(&real).cloned().ok_or_else(not_found)
     }
 
     fn open_read(&self, p: &Path) -> io::Result<Box<dyn ReadSeek>> {
         let state = lock(&self.state);
-        let entry = state
-            .entries
-            .get(p)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不存在"))?;
+        let real = follow(&state, p, true, 0)?;
+        let entry = state.entries.get(&real).ok_or_else(not_found)?;
         Ok(Box::new(Cursor::new(entry.data.clone())))
     }
 
     fn open_rw(&self, p: &Path) -> io::Result<Box<dyn WriteSeek>> {
-        if !lock(&self.state).entries.contains_key(p) {
-            return Err(io::Error::new(io::ErrorKind::NotFound, "不存在"));
-        }
+        let real = {
+            let state = lock(&self.state);
+            let real = follow(&state, p, true, 0)?;
+            if !state.entries.contains_key(&real) {
+                return Err(not_found());
+            }
+            real
+        };
         Ok(Box::new(MemFile {
             state: self.state.clone(),
-            path: p.to_path_buf(),
+            path: real,
             pos: 0,
         }))
     }
 
     fn create_truncate(&self, p: &Path) -> io::Result<Box<dyn WriteSeek>> {
-        lock(&self.state).entries.insert(
-            p.to_path_buf(),
+        let mut state = lock(&self.state);
+        let real = follow(&state, p, true, 0)?;
+        state.entries.insert(
+            real.clone(),
             MemEntry {
                 dir: false,
                 data: Vec::new(),
@@ -252,24 +351,24 @@ impl Fs for MemFs {
         );
         Ok(Box::new(MemFile {
             state: self.state.clone(),
-            path: p.to_path_buf(),
+            path: real,
             pos: 0,
         }))
     }
 
     fn read_to_string(&self, p: &Path) -> io::Result<String> {
         let state = lock(&self.state);
-        let entry = state
-            .entries
-            .get(p)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不存在"))?;
+        let real = follow(&state, p, true, 0)?;
+        let entry = state.entries.get(&real).ok_or_else(not_found)?;
         String::from_utf8(entry.data.clone())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "不是 UTF-8"))
     }
 
     fn write_string(&self, p: &Path, s: &str) -> io::Result<()> {
-        lock(&self.state).entries.insert(
-            p.to_path_buf(),
+        let mut state = lock(&self.state);
+        let real = follow(&state, p, true, 0)?;
+        state.entries.insert(
+            real,
             MemEntry {
                 dir: false,
                 data: s.as_bytes().to_vec(),
@@ -289,10 +388,7 @@ struct MemFile {
 impl Read for MemFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let state = lock(&self.state);
-        let entry = state
-            .entries
-            .get(&self.path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不存在"))?;
+        let entry = state.entries.get(&self.path).ok_or_else(not_found)?;
         let start = self.pos as usize;
         if start >= entry.data.len() {
             return Ok(0);
@@ -307,10 +403,7 @@ impl Read for MemFile {
 impl Write for MemFile {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
         let mut state = lock(&self.state);
-        let entry = state
-            .entries
-            .get_mut(&self.path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不存在"))?;
+        let entry = state.entries.get_mut(&self.path).ok_or_else(not_found)?;
         let start = self.pos as usize;
         let end = start + buf.len();
         if entry.data.len() < end {
@@ -329,10 +422,7 @@ impl Write for MemFile {
 impl Seek for MemFile {
     fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
         let state = lock(&self.state);
-        let entry = state
-            .entries
-            .get(&self.path)
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "不存在"))?;
+        let entry = state.entries.get(&self.path).ok_or_else(not_found)?;
         let new = match pos {
             SeekFrom::Start(value) => value,
             SeekFrom::Current(delta) => self.pos.saturating_add_signed(delta),
@@ -343,47 +433,30 @@ impl Seek for MemFile {
     }
 }
 
-fn lexical(path: &Path) -> PathBuf {
-    let mut out = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
-            Component::RootDir => out.push(component.as_os_str()),
-            Component::CurDir => {}
-            Component::ParentDir => {
-                out.pop();
-            }
-            Component::Normal(name) => out.push(name),
-        }
-    }
-    out
-}
-
 struct Pipe {
     buf: VecDeque<u8>,
     closed: bool,
 }
 
+/// 内存连接的一端。读有截止时间：对端不写也不关时返回 `TimedOut`，而不是无限等下去。
+#[derive(Clone)]
 struct Duplex {
     reader: Arc<(Mutex<Pipe>, Condvar)>,
     writer: Arc<(Mutex<Pipe>, Condvar)>,
 }
 
 fn duplex() -> (Duplex, Duplex) {
-    let a = Arc::new((
-        Mutex::new(Pipe {
-            buf: VecDeque::new(),
-            closed: false,
-        }),
-        Condvar::new(),
-    ));
-    let b = Arc::new((
-        Mutex::new(Pipe {
-            buf: VecDeque::new(),
-            closed: false,
-        }),
-        Condvar::new(),
-    ));
+    let pipe = || {
+        Arc::new((
+            Mutex::new(Pipe {
+                buf: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ))
+    };
+    let a = pipe();
+    let b = pipe();
     (
         Duplex {
             reader: a.clone(),
@@ -396,25 +469,56 @@ fn duplex() -> (Duplex, Duplex) {
     )
 }
 
-impl Read for Duplex {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+impl Duplex {
+    /// 最多等 `wait` 这么久；超时返回 `TimedOut`，对端关闭返回 `Ok(0)`。
+    /// 队列里有多少就拿多少（最多填满 `buf`），大文件段不至于逐字节加锁。
+    fn read_within(&mut self, buf: &mut [u8], wait: Duration) -> io::Result<usize> {
         if buf.is_empty() {
             return Ok(0);
         }
+        let deadline = Instant::now() + wait;
+        let (mutex, condvar) = &*self.reader;
+        let mut pipe = lock(mutex);
         loop {
-            let (mutex, condvar) = &*self.reader;
-            let mut pipe = lock(mutex);
-            if let Some(byte) = pipe.buf.pop_front() {
-                buf[0] = byte;
-                return Ok(1);
+            let available = pipe.buf.len().min(buf.len());
+            if available > 0 {
+                buf[..available].copy_from_slice(&pipe.buf.make_contiguous()[..available]);
+                pipe.buf.drain(..available);
+                return Ok(available);
             }
             if pipe.closed {
                 return Ok(0);
             }
-            pipe = condvar
-                .wait(pipe)
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{wait:?} 内没有等到对端的数据"),
+                ));
+            }
+            let (guard, _) = condvar
+                .wait_timeout(pipe, remaining)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pipe = guard;
         }
+    }
+
+    /// 关闭自己这一端的写方向：对端读完缓冲后读到 EOF。
+    fn close(&self) {
+        let (mutex, condvar) = &*self.writer;
+        lock(mutex).closed = true;
+        condvar.notify_all();
+    }
+
+    /// 对端写方向的观察句柄：用来有界地确认对端的处理函数已经返回。
+    fn peer_end(&self) -> PeerEnd {
+        PeerEnd(self.reader.clone())
+    }
+}
+
+impl Read for Duplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read_within(buf, READ_DEADLINE)
     }
 }
 
@@ -433,15 +537,36 @@ impl Write for Duplex {
 
 impl Drop for Duplex {
     fn drop(&mut self) {
-        let (mutex, condvar) = &*self.writer;
-        lock(mutex).closed = true;
-        condvar.notify_all();
+        self.close();
     }
 }
 
 impl Conn for Duplex {
     fn set_timeout(&mut self, _d: Option<Duration>) -> io::Result<()> {
         Ok(())
+    }
+}
+
+/// 服务端那一端的写方向。服务端的处理函数返回时会丢弃连接，这里就能观察到「已关闭」。
+struct PeerEnd(Arc<(Mutex<Pipe>, Condvar)>);
+
+impl PeerEnd {
+    /// 等对端关闭；超时返回 `false`（说明对端线程卡住了）。
+    fn wait_closed(&self, wait: Duration) -> bool {
+        let deadline = Instant::now() + wait;
+        let (mutex, condvar) = &*self.0;
+        let mut pipe = lock(mutex);
+        while !pipe.closed {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return false;
+            }
+            let (guard, _) = condvar
+                .wait_timeout(pipe, remaining)
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            pipe = guard;
+        }
+        true
     }
 }
 
@@ -476,20 +601,21 @@ fn make_ctx(
     })
 }
 
+/// 一条控制连接：客户端这一端加上服务端处理线程。
 struct Connector {
     client: Duplex,
+    server_end: PeerEnd,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Connector {
     fn new(ctx: Arc<ServerCtx>) -> Self {
         let (client, mut server) = duplex();
-        let ctx_for_thread = ctx.clone();
-        let thread = thread::spawn(move || {
-            handle_connection(&ctx_for_thread, &mut server, "1.2.3.4");
-        });
+        let server_end = client.peer_end();
+        let thread = thread::spawn(move || handle_connection(&ctx, &mut server, "1.2.3.4"));
         Self {
             client,
+            server_end,
             thread: Some(thread),
         }
     }
@@ -498,8 +624,8 @@ impl Connector {
         wire::write_json(&mut self.client, value).unwrap();
     }
 
-    fn recv(&mut self) -> Map<String, Value> {
-        wire::read_json(&mut self.client).unwrap()
+    fn recv_json(&mut self) -> Map<String, Value> {
+        wire::read_json(&mut self.client).expect("服务端应在截止时间内回一条 JSON")
     }
 
     fn auth(&mut self, password: &str) -> Map<String, Value> {
@@ -510,14 +636,14 @@ impl Connector {
             "ver": 2,
             "app": "test",
         }));
-        let hello = self.recv();
+        let hello = self.recv_json();
         let salt = hex::decode(hello["salt"].as_str().unwrap()).unwrap();
         let key = auth::derive_key(password, &salt);
         self.send(&json!({
             "op": "auth2",
             "proof": auth::proof_client(&key, &nc, &salt),
         }));
-        self.recv()
+        self.recv_json()
     }
 
     fn call(&mut self, op: &str, args: Value) -> Map<String, Value> {
@@ -527,36 +653,77 @@ impl Connector {
         };
         message.insert("op".into(), op.into());
         self.send(&Value::Object(message));
-        self.recv()
+        self.recv_json()
     }
 
     fn bye(mut self) {
         self.send(&json!({"op": "bye"}));
-        let _ = self.recv();
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
-        }
+        self.recv_json();
+        self.join_server();
     }
 
+    /// 服务端不再回包时（认证失败、协议版本不符）用这个收尾。
     fn finish(mut self) {
-        if let Some(thread) = self.thread.take() {
-            thread.join().unwrap();
+        self.client.close();
+        self.join_server();
+    }
+
+    /// 先有界地等服务端处理函数返回（它会关闭连接），再 join。
+    fn join_server(&mut self) {
+        if !self.server_end.wait_closed(THREAD_DEADLINE) {
+            panic!("服务端线程 {THREAD_DEADLINE:?} 内没有结束");
         }
+        self.thread.take().unwrap().join().unwrap();
     }
 }
 
-fn data_start(ctx: &Arc<ServerCtx>, hello: Value) -> (Duplex, thread::JoinHandle<()>) {
-    let (client, mut server) = duplex();
-    let ctx = ctx.clone();
-    let thread = thread::spawn(move || {
-        let hello = serde_json::from_value(hello).unwrap();
-        ratdesk_core::data::handle(&ctx, &mut server, "1.2.3.4", hello);
-    });
-    (client, thread)
+/// 一条数据连接。
+struct DataConn {
+    client: Duplex,
+    server_end: PeerEnd,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl DataConn {
+    fn start(ctx: &Arc<ServerCtx>, hello: Value) -> Self {
+        let (client, mut server) = duplex();
+        let server_end = client.peer_end();
+        let ctx = ctx.clone();
+        let thread = thread::spawn(move || {
+            let hello = serde_json::from_value(hello).unwrap();
+            ratdesk_core::data::handle(&ctx, &mut server, "1.2.3.4", hello);
+        });
+        Self {
+            client,
+            server_end,
+            thread: Some(thread),
+        }
+    }
+
+    /// 读出服务端在连接末尾发来的 JSON 回复。
+    fn recv_json(&mut self) -> Map<String, Value> {
+        wire::read_json(&mut self.client).expect("数据连接应在截止时间内回一条 JSON")
+    }
+
+    /// 关闭客户端这一端，等数据连接的处理函数返回后再 join。
+    fn finish(mut self) {
+        self.client.close();
+        if !self.server_end.wait_closed(THREAD_DEADLINE) {
+            panic!("数据连接线程 {THREAD_DEADLINE:?} 内没有结束");
+        }
+        self.thread.take().unwrap().join().unwrap();
+    }
 }
 
 fn file_content(fs: &MemFs, path: &Path) -> Vec<u8> {
     lock(&fs.state).entries.get(path).unwrap().data.clone()
+}
+
+fn names(entries: &[Value]) -> Vec<&str> {
+    entries
+        .iter()
+        .map(|entry| entry["n"].as_str().unwrap())
+        .collect()
 }
 
 #[test]
@@ -576,14 +743,9 @@ fn auth_and_control_ops() {
 
     let ls = c.call("ls", json!({}));
     assert_eq!(ls["ok"], true);
-    let names: Vec<&str> = ls["entries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|entry| entry["n"].as_str().unwrap())
-        .collect();
-    assert!(names.contains(&"a.txt"));
-    assert!(names.contains(&"sub"));
+    let listed = names(ls["entries"].as_array().unwrap());
+    assert!(listed.contains(&"a.txt"));
+    assert!(listed.contains(&"sub"));
 
     assert_eq!(c.call("cd", json!({"path": "sub"}))["ok"], true);
     let stat = c.call("stat", json!({"path": "../a.txt"}));
@@ -608,7 +770,7 @@ fn auth_failure_and_version_mismatch() {
 
     let mut c = Connector::new(ctx);
     c.send(&json!({"op": "auth1", "nc": "00", "ver": 1, "app": "old"}));
-    let response = c.recv();
+    let response = c.recv_json();
     assert_eq!(response["ok"], false);
     assert!(response["error"].as_str().unwrap().contains("协议版本"));
     c.finish();
@@ -631,22 +793,22 @@ fn put_get_and_resume() {
         json!({"path": path, "size": content.len(), "nstreams": 2}),
     );
     assert_eq!(put["ok"], true);
-    let token = put["token"].as_str().unwrap();
+    let token = put["token"].as_str().unwrap().to_owned();
     let ranges = put["ranges"].as_array().unwrap().clone();
-    let mut threads = Vec::new();
+    let mut conns = Vec::new();
     for range in ranges {
         let offset = range[0].as_u64().unwrap();
         let len = range[1].as_u64().unwrap();
         let chunk = &content[offset as usize..(offset + len) as usize];
-        let (mut client, thread) = data_start(
+        let mut conn = DataConn::start(
             &ctx,
             json!({"token": token, "offset": offset, "length": len}),
         );
-        client.write_all(chunk).unwrap();
-        threads.push(thread);
+        conn.client.write_all(chunk).unwrap();
+        conns.push(conn);
     }
-    for thread in threads {
-        thread.join().unwrap();
+    for conn in conns {
+        conn.finish();
     }
     assert_eq!(file_content(&fs, &target), content);
     assert_eq!(
@@ -656,13 +818,13 @@ fn put_get_and_resume() {
 
     let get = c.call("get_file", json!({"path": path, "nstreams": 1}));
     let token = get["token"].as_str().unwrap();
-    let (mut client, thread) = data_start(
+    let mut conn = DataConn::start(
         &ctx,
         json!({"token": token, "offset": 0, "length": content.len()}),
     );
     let mut got = vec![0u8; content.len()];
-    client.read_exact(&mut got).unwrap();
-    thread.join().unwrap();
+    conn.client.read_exact(&mut got).unwrap();
+    conn.finish();
     assert_eq!(got, content);
 
     let sidecar = root.join("big.bin.lpart");
@@ -677,9 +839,9 @@ fn put_get_and_resume() {
     assert_eq!(resumed["resume"], true);
     assert_eq!(resumed["done"], json!([[0, 5]]));
     let token = resumed["token"].as_str().unwrap();
-    let (mut client, thread) = data_start(&ctx, json!({"token": token, "offset": 5, "length": 5}));
-    client.write_all(b"56789").unwrap();
-    thread.join().unwrap();
+    let mut conn = DataConn::start(&ctx, json!({"token": token, "offset": 5, "length": 5}));
+    conn.client.write_all(b"56789").unwrap();
+    conn.finish();
     assert_eq!(
         c.call("put_end", json!({"path": path, "size": content.len()}))["ok"],
         true
@@ -698,14 +860,14 @@ fn batch_put_and_get() {
 
     let put = c.call("put_batch", json!({"path": "in"}));
     let token = put["token"].as_str().unwrap().to_owned();
-    let (mut client, thread) = data_start(&ctx, json!({"token": token}));
-    ratdesk_proto::batch::write_entry_header(&mut client, "a/b.txt", 3).unwrap();
-    client.write_all(b"abc").unwrap();
-    ratdesk_proto::batch::write_entry_header(&mut client, "c.txt", 2).unwrap();
-    client.write_all(b"de").unwrap();
-    ratdesk_proto::batch::write_eof(&mut client).unwrap();
-    let response = wire::read_json(&mut client).unwrap();
-    thread.join().unwrap();
+    let mut conn = DataConn::start(&ctx, json!({"token": token}));
+    ratdesk_proto::batch::write_entry_header(&mut conn.client, "a/b.txt", 3).unwrap();
+    conn.client.write_all(b"abc").unwrap();
+    ratdesk_proto::batch::write_entry_header(&mut conn.client, "c.txt", 2).unwrap();
+    conn.client.write_all(b"de").unwrap();
+    ratdesk_proto::batch::write_eof(&mut conn.client).unwrap();
+    let response = conn.recv_json();
+    conn.finish();
     assert_eq!(response["files"], 2);
     assert_eq!(response["bytes"], 5);
     assert_eq!(
@@ -724,15 +886,16 @@ fn batch_put_and_get() {
             .any(|entry| entry["rel"] == "a/b.txt")
     );
     let token = begin["token"].as_str().unwrap().to_owned();
-    let (mut client, thread) = data_start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
+    let mut conn = DataConn::start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
     let mut entries = Vec::new();
-    while let Some((rel, size)) = ratdesk_proto::batch::read_entry_header(&mut client).unwrap() {
+    while let Some((rel, size)) = ratdesk_proto::batch::read_entry_header(&mut conn.client).unwrap()
+    {
         let mut data = vec![0u8; size as usize];
-        client.read_exact(&mut data).unwrap();
+        conn.client.read_exact(&mut data).unwrap();
         entries.push((rel, data));
     }
-    let response = wire::read_json(&mut client).unwrap();
-    thread.join().unwrap();
+    let response = conn.recv_json();
+    conn.finish();
     assert_eq!(response["ok"], true);
     assert!(entries.contains(&("c.txt".into(), b"de".to_vec())));
     c.bye();
@@ -752,11 +915,11 @@ fn speed_and_gates() {
 
     let speed = c.call("speed_begin", json!({"mb": 1, "dir": "down"}));
     let token = speed["token"].as_str().unwrap().to_owned();
-    let (mut client, thread) = data_start(&ctx, json!({"token": token}));
+    let mut conn = DataConn::start(&ctx, json!({"token": token}));
     let mut got = vec![0u8; 1024 * 1024];
-    client.read_exact(&mut got).unwrap();
-    let response = wire::read_json(&mut client).unwrap();
-    thread.join().unwrap();
+    conn.client.read_exact(&mut got).unwrap();
+    let response = conn.recv_json();
+    conn.finish();
     assert_eq!(response["ok"], true);
     assert_eq!(response["bytes"], 1024 * 1024);
     c.bye();
@@ -780,5 +943,184 @@ fn root_escape_rejects_parent_and_symlink() {
     let link = c.call("stat", json!({"path": "link"}));
     assert_eq!(link["ok"], false);
     assert!(link["error"].as_str().unwrap().contains("权限"));
+    c.bye();
+}
+
+#[test]
+fn dangling_link_cannot_redirect_writes_outside_root() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.dir(base().join("outside"));
+    // 指向 root 外、目标还不存在的目录链接：往它下面写文件，真实文件系统会把文件创建在 root 外。
+    fs.link(root.join("dangling"), base().join("outside/missing"));
+    // 末段是指向 root 外、尚不存在的文件的链接：打开它写入时跟随链接，文件会落在 root 外。
+    fs.link(root.join("evil"), base().join("outside/secret.txt"));
+    // 指向 root 内的链接是正常用法，不能被误拦。
+    fs.file(root.join("real.txt"), b"hi".to_vec());
+    fs.link(root.join("alias"), root.join("real.txt"));
+    // 互相指向的两个链接：解析必须报错，不能死循环。
+    fs.link(root.join("loop_a"), root.join("loop_b"));
+    fs.link(root.join("loop_b"), root.join("loop_a"));
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    for op in [
+        json!({"op": "put_file", "path": "dangling/new.txt", "size": 1}),
+        json!({"op": "mkdir", "path": "dangling/dir"}),
+        json!({"op": "put_batch", "path": "dangling"}),
+        json!({"op": "put_file", "path": "evil", "size": 1}),
+    ] {
+        c.send(&op);
+        let response = c.recv_json();
+        assert_eq!(response["ok"], false, "{op}");
+        assert!(response["error"].as_str().unwrap().contains("权限"), "{op}");
+    }
+    assert!(fs.entry(&base().join("outside/missing/new.txt")).is_none());
+    assert!(fs.entry(&base().join("outside/secret.txt")).is_none());
+
+    let alias = c.call("stat", json!({"path": "alias"}));
+    assert_eq!(alias["size"], 2);
+
+    let looped = c.call("stat", json!({"path": "loop_a/x"}));
+    assert_eq!(looped["ok"], false);
+    assert!(
+        looped["error"]
+            .as_str()
+            .unwrap()
+            .contains("符号链接层数过多")
+    );
+    c.bye();
+}
+
+#[test]
+fn cd_without_root_is_normalized() {
+    let fs = Arc::new(MemFs::new());
+    fs.dir(base());
+    fs.dir(base().join("sub"));
+    let ctx = make_ctx(fs, "pw", None, false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let cwd = |response: &Map<String, Value>| response["cwd"].as_str().unwrap().to_owned();
+    let base = base();
+    let up = c.call("cd", json!({"path": ".."}));
+    // 回给控制端的 cwd 是消解了 `..` 的真实路径（对齐 os.path.normpath）。
+    assert_eq!(cwd(&up), base.parent().unwrap().to_string_lossy());
+    let down = c.call("cd", json!({"path": "work"}));
+    assert_eq!(cwd(&down), base.to_string_lossy());
+    let same = c.call("cd", json!({"path": "./sub/.."}));
+    assert_eq!(cwd(&same), base.to_string_lossy());
+    assert_eq!(cwd(&c.call("pwd", json!({}))), base.to_string_lossy());
+    c.bye();
+}
+
+#[test]
+fn put_file_creates_missing_parent() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let put = c.call("put_file", json!({"path": "a/b/c.txt", "size": 3}));
+    assert_eq!(put["ok"], true);
+    assert!(fs.entry(&root.join("a/b")).unwrap().dir);
+    c.bye();
+}
+
+#[test]
+fn del_removes_the_link_itself_and_treats_dangling_as_missing() {
+    let fs = Arc::new(MemFs::new());
+    let outside = base().join("outside.txt");
+    fs.file(&outside, b"keep".to_vec());
+    fs.link(base().join("link"), &outside);
+    fs.link(base().join("broken"), base().join("nowhere.txt"));
+    let ctx = make_ctx(fs.clone(), "pw", None, false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 存在性按跟随链接判断：悬空链接算不存在。
+    let missing = c.call("del", json!({"path": "broken"}));
+    assert_eq!(missing["ok"], false);
+    assert!(missing["error"].as_str().unwrap().contains("不存在"));
+
+    assert_eq!(c.call("del", json!({"path": "link"}))["ok"], true);
+    // 删的是链接本身，目标内容还在。
+    assert_eq!(file_content(&fs, &outside), b"keep".to_vec());
+    assert!(fs.entry(&base().join("link")).is_none());
+    c.bye();
+}
+
+#[test]
+fn directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(root.join("sub/deeper"));
+    fs.file(root.join("sub/deeper/f.txt"), b"123".to_vec());
+    fs.dir(root.join("locked"));
+    fs.file(root.join("locked/secret.txt"), b"x".to_vec());
+    fs.mark_unreadable(root.join("locked"));
+    fs.dir(root.join(".hidden"));
+    fs.file(root.join(".hidden/h.txt"), b"h".to_vec());
+    fs.dir(base().join("outside_dir"));
+    fs.file(base().join("outside_dir/o.txt"), b"oo".to_vec());
+    fs.link(root.join("join_link"), base().join("outside_dir"));
+    fs.link(root.join("file_link"), base().join("outside_dir/o.txt"));
+    fs.link(root.join("dead_link"), base().join("nowhere.txt"));
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let begin = c.call("get_begin", json!({"path": "."}));
+    assert_eq!(begin["ok"], true, "{begin:?}");
+    let mut dirs: Vec<String> = begin["dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|dir| dir.as_str().unwrap().to_owned())
+        .collect();
+    dirs.sort();
+    // 目录链接登记进 dirs 但不进去；读不了的子目录照样列出来（参考实现的 os.walk 也是先列再下），
+    // 只是不进去；以 `.` 开头的子目录不进。
+    assert_eq!(dirs, ["join_link", "locked", "sub", "sub/deeper"]);
+    let mut batch: Vec<(String, u64)> = begin["batch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            (
+                entry["rel"].as_str().unwrap().to_owned(),
+                entry["size"].as_u64().unwrap(),
+            )
+        })
+        .collect();
+    batch.sort();
+    // 文件链接按目标的大小列出；悬空链接和读不了的目录里的文件跳过，整个列举不失败。
+    assert_eq!(
+        batch,
+        [
+            ("file_link".to_owned(), 2),
+            ("sub/deeper/f.txt".to_owned(), 3)
+        ]
+    );
+    assert_eq!(begin["total"], 5);
+
+    // ls 里目录链接要列成目录，控制端才能把它当文件夹点进去。
+    let ls = c.call("ls", json!({}));
+    for entry in ls["entries"].as_array().unwrap() {
+        match entry["n"].as_str().unwrap() {
+            "join_link" => {
+                if cfg!(windows) {
+                    assert_eq!(entry["d"], true, "{entry}");
+                }
+                assert_eq!(entry["s"], 0);
+            }
+            "file_link" => assert_eq!(entry["d"], false),
+            _ => {}
+        }
+    }
     c.bye();
 }
