@@ -1,24 +1,14 @@
-<!-- BEGIN workbench-pointer · v1 · 勿手改本块（由 GuitaristRin/Projects 统一维护；改模板请改 templates/repo-AGENTS-block.md） -->
-> **本文件只写本仓特有的规则。跨仓通用约定不在本仓重复**，唯一真源是工作台文档库：
-> - Windows：`%USERPROFILE%\Documents\Projects\AGENTS.md`
-> - Linux：`~/projects/AGENTS.md` → `~/projects/Arcturius/AGENTS.md`（按序取第一个存在的）
-> - 远端：<https://github.com/GuitaristRin/Projects/blob/main/AGENTS.md>
->
-> 动手之前先读它。**读不到就在报告里写明「工作台未读到」**，然后按本文件执行，不要猜。
-> 新发现的通用规则先回流工作台（见工作台文档库「回流与同步」），本文件只留引用，不抄正文。
-> 冲突优先级：用户当前明确指令 > 本仓特有规则 > 工作台通用规则。
-<!-- END workbench-pointer -->
-
 # RatDesk · 本仓入口
 
 本文件适用于整个仓库，供在此项目中工作的 AI 编码助手与开发者阅读。
 开始任何开发任务前，先按下方「任务路由」按需加载对应规范 Skill，**不在本文件重复复制各 Skill 正文**，避免多处规则漂移。
+本文件是自包含的：仓库里用到的规则都写在仓库里（本文件、各 Skill、决策笔记），不依赖任何人机器上的个人目录或别的仓库。
 
 ## 仓库概览
 
 - `pc/`：Windows / Linux（X11）双平台被控端与控制端，核心为单文件 [pc/ratdesk.py](pc/ratdesk.py)（纯 Python 3.8+ 标准库）。
 - `android/`：纯 Kotlin 安卓控制端（`android/app/` 界面层 + `android/protocol/` 协议与自测层），与 PC 端逐字节兼容 `PROTO_VER = 2`。
-- Rust 重写（`Cargo.toml`、`crates/`）：与 Python/Android 共线路协议，目标是在等价后替换 `pc/ratdesk.py`；当前仍在 `takahashi-refac` 分支上推进。
+- Rust 重写（`Cargo.toml`、`crates/`）：与 Python/Android 共线路协议，目标是在等价后替换 `pc/ratdesk.py`；在独立的功能分支上推进，合并之前不影响 `main` 上的 Python / Android。
 
 ## 任务路由
 
@@ -37,6 +27,7 @@
 
 - **线路协议**：[spec/protocol.md](spec/protocol.md)。各端不共享实现，只共享 spec；改协议先改 spec。
 - **参考实现**：`pc/ratdesk.py`。Rust 重写达到等价之前，它是行为真值，不删、不改。
+  spec 和它冲突时以它为准，并且先修 spec；已经知道的差距和有意偏离记在 spec 的「§0 · 基线与已知差异」，不要另起一处。
 - **在途任务**：[docs/proposed/](docs/proposed/)。
 - **黄金向量**：`spec/vectors/v2.json`，由 `python -I spec/vectors/gen_vectors.py` 从 `ratdesk.py` 生成。
   这是只读夹具：测试红了只修实现，不改向量；向量错了先改 spec 或生成脚本，再重新生成。
@@ -49,8 +40,14 @@
 
 ## Rust 部分
 
-- 除 `ratdesk-platform` 外，所有 crate 都 `#![forbid(unsafe_code)]`。
+- 除 `ratdesk-platform` 外，所有 crate 都 `#![forbid(unsafe_code)]`；`ratdesk-platform` 里每个 `unsafe` 块都要带 `// SAFETY:` 说明。
 - 提交前：`cargo fmt --check`、`cargo clippy --workspace -- -D warnings`、`cargo test --workspace`。
+- 被控端的行为语义有意偏离参考实现的地方，以及防回归约束，记在决策笔记里，改之前先读：
+  [文件系统与路径语义](.agents/notes/implemented/bug-fix/2026-12-04-rust-controlled-end-fs-semantics.md)、
+  [只读门控与 caps](.agents/notes/implemented/bug-fix/2026-12-04-rust-read-only-gating-and-caps.md)、
+  [不发 TLS 会话票据](.agents/notes/implemented/bug-fix/2026-12-04-rust-server-sends-no-tls-session-tickets.md)。
+- Rust 被控端的行为改动，除了内存管道上的契约测试，还要用参考实现的 Python 控制端走一遍真实 TLS 的互操作回环；
+  只测契约会漏掉传输层的问题（会话票据导致上传丢数据就是这样一个例子）。
 
 ## 全局红线
 
@@ -89,9 +86,9 @@
 
 ## 提交纪律
 
-> 按工作台 `AGENTS.md` §5 和其「提交」文档执行；下面是按本仓要求摘录的要点，两边冲突时以工作台为准。
+> 分支选择、安全推送、worktree 隔离和 PR 交付的完整流程见 [git-workflow](.agents/skills/git-workflow/SKILL.md)；下面只写提交本身的要求。
 
-**分支**：Rust 重写在 `takahashi-refac` 分支上做；不改动主仓库 `main` 的 Python/Android 现状。
+**分支**：Rust 重写在独立的功能分支上做，通过 PR 合入；合并之前不改动主仓库 `main` 的 Python / Android 现状。
 
 **标题**：`<type>(<scope>): <中文摘要>`，摘要写做完的结果，不写「修改了 X」。
 
@@ -113,5 +110,5 @@
 3. 撤掉本地调试用的路径覆盖、临时开关和 `[patch]`。
 4. 跑相称的检查（Rust 部分见上文「Rust 部分」），不新增告警。
 
-**边界**：本地提交可以主动做；**推送必须等明确指示**；禁止 force-push、改写已推送历史和绕过 hooks；
+**边界**：**提交和推送都必须等用户明确指示**（见上文「Git 与 PR 授权边界」）；禁止 force-push、改写已推送历史和绕过 hooks；
 tag 和 release 等指示。不建 `*_log.md` 这类流水账：历史看 `git log`，裁定看 `docs/DECISIONS.md`。
