@@ -1,12 +1,68 @@
 # RatDesk 线路协议 v2（PROTO_VER = 2）
 
-> **地位**：本文件是 RatDesk 线路协议的正典。各端（`pc/ratdesk.py`、`android/`、Rust 重写）
+> **地位**：本文件是 RatDesk 线路协议的契约文本。各端（`pc/ratdesk.py`、`android/`、Rust 重写）
 > **不共享实现，共享本 spec**；改协议先改这里，再改各端。
 >
+> **以谁为准**：本文由 `pc/ratdesk.py` 逆向整理而来。两者冲突时，**以已合并的 `pc/ratdesk.py`
+> 的实际行为为准**，并且先修正本文、再改其他端；其他端与本文冲突时按本文修。
+> 主仓库里尚未合并的参考实现改动不算「已合并的行为」，等它合并后再回来更新本文。
+> 已经知道的差距记在下面的「§0 · 基线与已知差异」，不要把「没写进正文」当成「不存在」。
+>
 > **来源**：2026-12-02 从 `pc/ratdesk.py` v1.15 与 `android/protocol/` v0.5 逆向整理。
-> 每条后面的 `py:NNNN` 是 `pc/ratdesk.py` 的行号（v1.15，提交 `c76e614`），用来对照；
-> 代码与本文冲突时先记差异、再决定修哪一边，不默认代码正确。
+> 每条后面的 `py:NNNN` 是 `pc/ratdesk.py` 的行号（v1.15，提交 `c76e614`），用来对照。
 > 标 **〔未定〕** 的是现实现里的行为，但还没确认它是有意的契约。
+
+---
+
+## 0 · 基线与已知差异
+
+正文按 v1.15 整理。参考实现之后又发了 v1.16–v1.18.1，Rust 被控端只实现了其中一部分；
+另有一批审计修复还在主仓库工作区、没有合并。三处的差距都记在这里，免得各自以为对方知道。
+
+### 0.1 参考实现 v1.16–v1.18.1 新增、正文尚未收录的内容
+
+| 范围 | 变化 | Rust 被控端 |
+|---|---|---|
+| 控制连接 | 新增 `ping` → `{"ok":true}`，控制端用来测 RTT | 未实现 |
+| `info.caps` | 新增 `gamepad`（bool） | 未实现 |
+| `desktop_begin` | 请求可带 `ack`、`jpeg`，响应回 `ack`、`jpeg` | 未实现（WP4） |
+| 桌面 input | 新增 `ack {seq}`（每收到一帧，回累计帧号）、`mr {dx,dy}`（相对鼠标）、`pad_add {id,name}`、`pad_del {id}`、`pad {id,b,lt,rt,lx,ly,rx,ry}`；`release` 同时复位手柄 | 未实现（WP4） |
+| 桌面 stream | 新增通知 `pad_status {id,ok,backend,msg}`、`rumble {id,lm,sm}` | 未实现（WP4） |
+| 帧格式 | `flags` bit1 = JPEG 帧：单矩形、单数据块，`raw_total` 等于 JPEG 的字节数 | 未实现（WP4） |
+| 发送策略 | 帧率上限 30 → 60，`eco` 档 15（发送方策略，不是契约） | — |
+
+### 0.2 Rust 被控端有意偏离参考实现的地方
+
+这些偏离是定下来的，不是遗漏。改动前先改这里。
+
+| 项 | 参考实现（v1.18.1） | Rust 被控端 | 理由 |
+|---|---|---|---|
+| `--read-only` 门控 | 只拦 `put_file put_batch mkdir mkdirs del`，文案「写入操作已禁用」 | 另拦 `exec`、`clip_set`、`msg`，文案「该写入/控制操作已禁用」 | 只读是「可看不可控」，留着 `exec` 等于没有只读。与 §0.3 的审计修复一致 |
+| `info.caps` | `exec`、`msg` 等恒为 true，不反映启动开关 | 新增 `read_only`、`no_exec`、`clip_write`；RO 时 `exec`、`clip_write`、`msg` 为 false，NX 时 `desktop`、`screen`、`clip`、`exec` 等为 false | 控制端按 `caps` 置灰入口，不能夸大能力。与 §0.3 的审计修复一致 |
+| `nstreams` 缺省或为 0 | `put_file`、`get_file` 都按 1 段处理 | 都按 `auto_streams(size)` 分段 | 大文件只有一路连接。与 §0.3 的审计修复一致 |
+| `put_end` | 直接比对文件大小 | 先等在途的 `put` 数据连接写完（总上限 30 s，5 s 无进展也结束），再比对 | 控制端 `sendall` 一返回就能发 `put_end`，这时数据可能还没落盘，会被误判成失败。与 §0.3 的审计修复一致 |
+| 续传的分段数 | sidecar 没记 `nstreams` 时按 1 段 | sidecar 没记时用控制端这次给的 `nstreams`，再没有就 `auto_streams(size)` | 同上 |
+| 目录遍历 | `os.walk` 会跟着 junction 一路递归，遇到指向自己的 junction 要到路径超长才停 | 目录链接（junction、符号链接）只登记进 `dirs`，不进去 | 避免成环和越界遍历 |
+| `ls` 里的目录链接 | Windows 上 junction 是 `d:1`、目录符号链接是 `d:0`；类 Unix 上符号链接都是 `d:0` | Windows 上 junction 和目录符号链接都是 `d:1`；类 Unix 一致 | 标准库分不出 junction 和目录符号链接；控制端要能把它们当文件夹点进去 |
+| `del` 一个链接 | 先解析到目标，删掉的是**目标**；目标是目录时连内容一起递归删 | 路径本身是链接时只删链接，不动目标 | 删一个 junction 不应该把目标目录的内容删光 |
+| 子进程输出解码 | utf-8 → gbk → cp936 → locale → latin-1 | UTF-8 → 936 → 系统 ANSI 代码页 → 系统 OEM 代码页 → latin-1 | 标准库不带编码表，改用系统接口；比参考实现多试一个 OEM 代码页 |
+
+### 0.3 主仓库里尚未合并的参考实现改动
+
+主仓库工作区里有一批审计修复还没合并。合并之后它们就是参考行为，届时要回头补正文。已知的线路可见变化：
+
+- 新操作 `rename`（`src, dst, overwrite?`）、`drives`、`hash`；`--read-only` 同时拦 `rename`。
+- `ls` 响应新增 `path`、`total`、`truncated`。
+- `put_end` 接受可选的 `token`、`mtime`、`want_sha256`：成功时恢复 mtime，并回 `sha256`；
+  `get_file` 回 `mtime`，带 `want_sha256` 时回 `sha256`。
+- `info.caps` 新增 `clip_write`、`read_only`、`no_exec`、`text_input`、`rename`、`drives`、`hash`。
+- 中继：target 注册成功回 `{"ok":true,"hb":间隔}`；target 每 25 s 发 `{"op":"hb"}`，75 s 无包判掉线；
+  `auth` 带一次性 `nonce`（HMAC 的输入多拼一段），中继在 120 s 内拒绝重复的 nonce；
+  `dial` 带 `client_ip`；同一 ID 重新注册时替换旧连接。
+- 桌面 input 新增 `text`（文本输入）、`refresh_mons`（重新枚举显示器）；stream 新增 `monitors` 通知。
+
+其中只读门控扩展、`caps` 的策略字段、`nstreams` 自动分段、`put_end` 落盘屏障四项，
+Rust 被控端已经按这批改动实现（见 §0.2）；其余没有实现。
 
 ---
 
@@ -18,6 +74,7 @@
 | 中继端口 | TCP `47780`（`DEFAULT_RELAY_PORT`，py:1353） |
 | 加密 | 所有被控端连接都是 TLS；被控端用自签名证书 |
 | 证书校验 | 控制端不走 CA 校验，用 **TOFU 指纹固定**（§1.1） |
+| 会话票据 | 被控端握手后**不发** TLS 1.3 会话票据（py:1289 `ctx.num_tickets = 0`）。控制端的数据连接是「发完就关、不读回」的，票据留在它的接收缓冲里没读，关闭时系统发的是复位包，被控端还没读走的数据就丢了（上传丢尾、`put_end` 大小不符） |
 | TCP 选项 | 双方 `TCP_NODELAY`；收发缓冲各 4 MiB（py:1400，Kotlin `RatClient`） |
 
 ### 1.1 证书指纹与目标机 ID
@@ -77,6 +134,8 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 - 被控端用常数时间比较 `proof`；验证失败先延迟 0.6 s 再回应（py:1159）。
 - 控制端**必须**校验服务端 `proof`，不一致就断开（双向认证）。
 - 两端 `ver` 不一致：被控端拒绝并说明原因；控制端也必须拒绝。
+- `host`、`user` 取自系统接口（Python：`platform.node()`、`getpass.getuser()`），
+  不能只读环境变量：Windows 服务、systemd、cron 里启动的进程常常没有 `COMPUTERNAME`、`USERNAME` 这些变量。
 - **失败锁定**：同一来源 IP 连续失败 8 次，锁定 30 s（py:566–581）。
   **〔未定〕** 经中继进来的连接，peer 一律记作 `"relay"`（py:1758），所以所有中继用户共用同一个锁定计数。
 
@@ -105,6 +164,10 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 路径参数都由服务端按会话 `cwd` 解析；设了 `--root` 时，解析结果必须落在 root 内，
 否则返回权限错误（py:483–500）。
 
+- 解析会跟随路径上的符号链接，**包括目标还不存在的悬空链接**（`os.path.realpath` 的行为）：
+  root 里的一个悬空链接不能把写入引到 root 外。链接层数超过 32 层时报错，既不算越界、也不放行。
+- 没设 `--root` 时只做词法规范化：先消解 `.` 和 `..`，所以 `cd ..` 之后回给控制端的 `cwd` 里不带 `..`。
+
 | op | 参数 | 成功响应字段 | 门控 |
 |---|---|---|---|
 | `ls` | `path?`（默认 `.`） | `entries[{n,d,s,m}]`（最多 5000 条，目录在前、按名字不分大小写排序），`cwd` | |
@@ -115,44 +178,72 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 | `mkdirs` | `path, dirs[]`（相对路径） | — | RO |
 | `del` | `path` | — | RO |
 | `put_file` | `path, size, nstreams?` | `token, ranges[[off,len]], done[[off,len]], resume, cwd` | RO |
-| `put_end` | `path, size` | `size`（实际大小，不存在时为 -1）, `expect` | |
+| `put_end` | `path, size, token?` | `size`（实际大小，不存在时为 -1）, `expect` | |
 | `put_batch` | `path`（目标目录） | `token` | RO |
 | `put_batch_end` | `token` | `files, bytes, done[rel]` | |
 | `get_begin` | `path, only?[rel]` | 文件：`kind:"file", base, size`；目录：`kind:"batch", base, token, dirs[], batch[{rel,size}], big[{rel,size}], total` | |
 | `get_file` | `path, nstreams?` | `size, token, ranges` | |
-| `exec` | `cmd, timeout?`（默认 3600，最大 86400） | `code, elapsed, out, err`（各截断到 8 MiB） | NX |
+| `exec` | `cmd, timeout?`（默认 3600，最大 86400） | `code, elapsed, out, err`（各截断到 8 MiB） | NX, RO |
 | `screen` | — | `png`（base64） | NX |
-| `msg` | `text` | — | NX |
+| `msg` | `text` | — | NX, RO |
 | `clip_get` | — | `text` | NX |
-| `clip_set` | `text` | — | NX |
+| `clip_set` | `text` | — | NX, RO |
 | `desktop_begin` | `quality?, view_w?` | `token, quality, monitors[{x,y,w,h,primary?}], max_scale` | NX |
 | `info` | — | `host, user, platform, cpu, cwd, caps, disk_total?, disk_free?, mem_total?, mem_free?` | |
 | `speed_begin` | `mb?`（默认 256，最大 8192）, `dir:"down"\|"up"` | `token, size` | |
 
 门控：`NX` = 被控端 `--no-exec` 时拒绝；`RO` = `--read-only` 时拒绝（py:1184–1193）。
+拒绝时回 `{"ok":false,"error":<文案>}`：NX 是「被控端为纯文件模式(--no-exec)，该操作已禁用」，
+RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用」。
+**`exec`、`msg`、`clip_set` 上的 RO 是 Rust 端的扩展**（见 §0.2）：参考实现 v1.18.1 在只读模式下只拦文件写入。
 `put_end` 和 `put_batch_end` 不受 RO 拦截，但它们只做收尾。
 
 字段说明：
 - `entries` 项：`n` 名字，`d` 是否目录，`s` 字节数（目录为 0），`m` 修改时间（Unix 秒，整数）。
+  `d`、`s` 取的是**不跟随链接**的元数据（py:742 `_entries`）：Windows 上 junction 在 `os.lstat` 里就是目录，
+  所以是 `d:1`、`s:0`。指向文件的符号链接是 `d:0`。
+- 判断参数路径的类型时**跟随**链接：`ls`、`cd` 可以进目录链接，`stat` 报目标的大小，悬空链接按「不存在」处理。
+- `del`：存在性按跟随链接判断，悬空链接回 `不存在: <path>`。路径本身是链接时只删链接、不动目标
+  （Rust 端行为，见 §0.2）。
+- `put_file` 会先建父目录（py:760–762）。`nstreams` 缺省或为 0 时按 `auto_streams(size)` 分段（见 §0.2）。
+- `put_end` 可以带 `token`，不带时按 `path` 找最近一次 `put_file` 的令牌（Windows 上不区分大小写）。
+  找到令牌后先等这个文件的 `put` 数据连接写完，再比对大小（§4.6）。
 - `get_begin` 目录模式：< 8 MiB 的文件进 `batch`（打包走一条批量流），其余进 `big`（逐个 `get_file`）。
-  跳过以 `.` 开头的子目录。`batch` 超过 20000 条直接报错。传 `only` 时只保留 `batch` 里的这些 rel，`big` 置空。
-- `info.caps`（py:650）：`{platform:"win"|"x11"|"cli", desktop, screen, exec, clip, msg}`，均为 bool。
+  跳过以 `.` 开头的子目录。读不了的子目录照样列进 `dirs`，只是不进去；取不到大小的文件跳过，
+  整个列举不因它们失败。目录链接（junction、符号链接）只登记进 `dirs`、不进去（见 §0.2），
+  悬空链接跳过。`batch` 超过 20000 条直接报错。传 `only` 时只保留 `batch` 里的这些 rel，`big` 置空。
+- `exec`：命令串**原样**交给系统 shell（Windows `cmd /C`，类 Unix `sh -c`），工作目录是会话 `cwd`。
+  不能按 C 运行库的规则给参数加转义，否则带引号的命令（`dir "C:\Program Files"`）会被改坏。
+  输出的解码顺序见 §0.2。
+- `info.caps`（py:650）：`{platform:"win"|"x11"|"cli", desktop, screen, exec, clip, clip_write, msg,
+  read_only, no_exec}`，均为 bool。后三个键和 `clip_write` 是 Rust 端新增的（见 §0.2），旧控制端忽略即可。
+  取值同时反映平台能力和启动开关：`read_only`、`no_exec` 原样回显开关；`exec`、`clip_write`、`msg`
+  在 RO 或 NX 下为 false；`desktop`、`screen`、`clip` 在 NX 下为 false。
   **没有 `caps` 的旧被控端，控制端按「全能力 Windows」处理。**
-- `info.python` 是 Python 端特有字段，其他实现可以不发。
+- `info.python` 是 Python 端特有字段，其他实现可以不发。Rust 被控端会填自己的版本串，
+  因为现有的 Python 控制端无条件读它。
 
 ### 4.5 分段规则（py:431–454）
 
 - `split_ranges(size, k)`：`k' = clamp(k, 1, ceil(size / 8 MiB))`，按 `ceil(size / k')` 等分，
   返回 `[[off, len], ...]`。`size <= 0` 返回 `[[0, 0]]`。
 - `auto_streams(size)`（控制端选 `nstreams` 时用）：≥256 MiB → 6，≥64 MiB → 4，≥8 MiB → 2，否则 1。
+- 被控端在 `get_file`、`put_file` 的 `nstreams` 缺省或为 0 时也用 `auto_streams(size)`（Rust 端行为，
+  见 §0.2）；明确给了正数就用给的值，再经 `split_ranges` 夹到上限。
 
 ### 4.6 断点续传（py:734–783）
 
 - 被控端在目标文件旁边写 `<path>.lpart` sidecar：`{"size":N, "nstreams":k, "done":[[off,len],...]}`。
 - `put_file` 时，sidecar 存在、`size` 相同且目标文件存在 → `resume:true`，用 sidecar 里的 `nstreams` 重新分段，
   并回传 `done`。控制端只需要补传不在 `done` 里的段。
+  sidecar 没记 `nstreams` 时用控制端这次给的值，再没有就用 `auto_streams(size)`（见 §0.2）。
 - 否则清空目标文件、删除 sidecar，从头开始。
-- `put_end` 时实际大小等于 `size` → 删除 sidecar。
+- `put` 数据连接每完整收到一段，就把这段记进 sidecar 的 `done` 并落盘；传了一半断掉的段不记，
+  所以续传时这一段要整段重传。
+- `put_end` 先等落盘再比对：这个文件的 `put` 数据连接可能还在写（控制端的 `sendall` 只是把数据交给了
+  内核发送缓冲）。被控端等到「没有在途的 `put` 连接，且所有非空分段都已登记完成」才读文件大小；
+  总上限 30 s，既没有在途连接也没有新分段完成时最多再等 5 s，到头就按当时的大小比对（见 §0.2）。
+- 实际大小等于 `size` → 删除 sidecar。
 - **sidecar 的文件名和格式就是持久化契约**，Python 和 Rust 被控端必须能互相续传。
 
 ---
@@ -206,6 +297,8 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 | `fluent` | 2 | 30 | 1 |
 | `hd` | 1 | 30 | 1 |
 | `eco` | 2 | 10 | 6 |
+
+上表是 v1.15 的值。参考实现 v1.18.1 的帧率上限是 60、`eco` 档 15（见 §0.1）。
 
 缩放和帧率调度属于被控端内部策略，**不是线路契约**；线路上只有帧头里的 `scale` 字段。
 
@@ -316,3 +409,10 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 - [ ] v1.15 「并发会话共享抓屏」之后的 stream 上限语义。
 - [ ] `~/.ratdesk/` 下各 JSON 的字段格式。
 - [ ] Linux 被控端的 VK → keysym 映射表（Windows VK 是线路契约，映射表是 X11 实现细节）。
+- [ ] 把 §0.1 列的 v1.16–v1.18.1 新增内容补进正文：`ping`、`caps.gamepad`、`desktop_begin` 的
+  `ack` / `jpeg`、手柄与相对鼠标输入、`pad_status` / `rumble` 通知、JPEG 帧。
+- [ ] §0.3 的审计修复合并之后，把 `rename` / `drives` / `hash`、`ls` 的新字段、`mtime` / `sha256`、
+  caps 新键、中继心跳与 nonce、`text` / `refresh_mons` / `monitors` 补进正文。
+- [ ] Rust 被控端对 §0.1、§0.3 的支持范围逐项确认，更新 §0 里标「未实现」的栏。
+- [ ] `ls` 的 `d` 对目录符号链接的取值（§0.2）要不要和参考实现完全对齐：需要区分 junction 和
+  目录符号链接，标准库做不到。
