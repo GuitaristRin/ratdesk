@@ -3,6 +3,7 @@
 // 测试辅助函数不是 #[test]，clippy.toml 的 allow-unwrap-in-tests 管不到它们。
 #![allow(clippy::unwrap_used)]
 
+use ratdesk_proto::desktop;
 use ratdesk_proto::msg::{Auth1, DataHello, InputEvent, Quality, StreamNotice};
 use ratdesk_proto::{ProtoError, batch, relay, wire};
 use std::io::Cursor;
@@ -124,6 +125,135 @@ fn batch_entries_roundtrip_and_rel_rules() {
     for bad in ["", "a/../b", "a//b", "C:/x", ".."] {
         assert!(batch::validate_rel(bad).is_err(), "{bad:?} 应被拒绝");
     }
+}
+
+/// 发送方向不校验、也不改写文件名：清单里是什么，线上就是什么。
+/// 类 Unix 上文件名里带 `:`、`\` 是合法的，参考实现原样发送（py:1117）。
+#[test]
+fn batch_entry_headers_are_sent_verbatim() {
+    for rel in ["12:30.txt", r"a\b.txt", "C:/x", "..odd", " leading space"] {
+        let mut buf = Vec::new();
+        batch::write_entry_header(&mut buf, rel, 7).unwrap();
+        // 接收方向只查长度和 UTF-8，名字原样交回，越界与否由 safe_join 在使用时校验。
+        assert_eq!(
+            batch::read_entry_header(&mut Cursor::new(&buf)).unwrap(),
+            Some((rel.to_owned(), 7)),
+            "{rel:?}"
+        );
+    }
+}
+
+#[test]
+fn malformed_batch_entry_headers_are_rejected() {
+    // 名长超过上限：分配缓冲之前就拒绝。
+    let over = (batch::REL_MAX + 1).to_be_bytes();
+    assert!(matches!(
+        batch::read_entry_header(&mut Cursor::new(over)),
+        Err(ProtoError::Malformed(_))
+    ));
+    // 名字不是 UTF-8。
+    let mut invalid = 2u32.to_be_bytes().to_vec();
+    invalid.extend_from_slice(&[0xff, 0xfe]);
+    invalid.extend_from_slice(&0u64.to_be_bytes());
+    assert!(matches!(
+        batch::read_entry_header(&mut Cursor::new(invalid)),
+        Err(ProtoError::Malformed(_))
+    ));
+    // 读到一半断开。
+    let cut = [0u8, 0, 0, 3, b'a'];
+    assert!(matches!(
+        batch::read_entry_header(&mut Cursor::new(cut)),
+        Err(ProtoError::Closed)
+    ));
+}
+
+#[test]
+fn malformed_frame_headers_are_rejected() {
+    let rect = desktop::Rect {
+        x: 0,
+        y: 0,
+        w: 4,
+        h: 4,
+    };
+    let good = desktop::FrameHeader {
+        sw: 1920,
+        sh: 1080,
+        full: true,
+        scale: 1,
+        rects: vec![rect],
+        nchunk: 1,
+        raw_total: 64,
+    };
+    let bytes = good.encode();
+    assert_eq!(desktop::FrameHeader::decode(&bytes).unwrap(), good);
+
+    let mut wrong_tag = bytes.clone();
+    wrong_tag[0] = 0x03;
+    assert!(
+        desktop::FrameHeader::decode(&wrong_tag).is_err(),
+        "标记不对"
+    );
+    assert!(
+        desktop::FrameHeader::decode(&bytes[..bytes.len() - 8]).is_err(),
+        "长度和 nrect 对不上"
+    );
+    let mut wrong_total = bytes.clone();
+    let last = wrong_total.len() - 1;
+    wrong_total[last] = 63;
+    assert!(
+        desktop::FrameHeader::decode(&wrong_total).is_err(),
+        "raw_total 和矩形面积不符"
+    );
+    assert!(desktop::FrameHeader::decode(&[0x02, 0, 0]).is_err(), "太短");
+}
+
+#[test]
+fn malformed_chunks_are_rejected() {
+    let raw = vec![7u8; 5000];
+    let chunk = desktop::encode_chunk(&raw, 6);
+    let mut out = Vec::new();
+    desktop::decode_chunk(&chunk, &mut out).unwrap();
+    assert_eq!(out, raw);
+
+    assert!(
+        desktop::decode_chunk(&chunk[..5], &mut Vec::new()).is_err(),
+        "太短"
+    );
+    assert!(
+        desktop::decode_chunk(&chunk[..chunk.len() - 1], &mut Vec::new()).is_err(),
+        "comp_len 和实际负载对不上"
+    );
+    // 声明的 raw_len 超过上限：不去分配也不去解压，直接拒绝（py:5927）。
+    let mut huge = chunk[..8].to_vec();
+    huge[4..8].copy_from_slice(&(desktop::CHUNK_RAW_MAX + 1).to_be_bytes());
+    huge.extend_from_slice(&chunk[8..]);
+    assert!(
+        matches!(
+            desktop::decode_chunk(&huge, &mut Vec::new()),
+            Err(ProtoError::TooLarge { .. })
+        ),
+        "raw_len 超过上限"
+    );
+    // 解压出来的长度和声明的对不上。
+    let mut off_by_one = chunk.clone();
+    off_by_one[7] ^= 1;
+    assert!(
+        desktop::decode_chunk(&off_by_one, &mut Vec::new()).is_err(),
+        "解压长度与 raw_len 不符"
+    );
+}
+
+#[test]
+fn relay_hello_debug_output_never_shows_the_auth() {
+    let h = relay::Hello {
+        role: relay::Role::Target,
+        id: "A1B2C3".into(),
+        session: String::new(),
+        auth: "feedface".to_owned(),
+    };
+    let shown = format!("{h:?}");
+    assert!(!shown.contains("feedface"), "{shown}");
+    assert!(shown.contains("<redacted>"), "{shown}");
 }
 
 #[test]

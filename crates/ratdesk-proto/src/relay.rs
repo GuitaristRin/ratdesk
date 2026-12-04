@@ -19,7 +19,7 @@ pub enum Role {
 }
 
 /// 发给中继的第一行。未用到的字段按空串处理（参与 HMAC 时也是空串）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
     pub role: Role,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -28,6 +28,18 @@ pub struct Hello {
     pub session: String,
     #[serde(default)]
     pub auth: String,
+}
+
+impl std::fmt::Debug for Hello {
+    /// `auth` 是用中继密码算出来的 HMAC，落进日志就等于给出离线爆破的素材，不打印。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hello")
+            .field("role", &self.role)
+            .field("id", &self.id)
+            .field("session", &self.session)
+            .field("auth", &"<redacted>")
+            .finish()
+    }
 }
 
 /// 中继的回应行，以及 target 长连接上下发的 `{"op":"dial","session":..}`。

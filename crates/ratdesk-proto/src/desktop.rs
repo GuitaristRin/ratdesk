@@ -164,6 +164,10 @@ pub fn encode_chunk(raw: &[u8], level: u32) -> Vec<u8> {
     out
 }
 
+/// 一个数据块解压后的上限（py:5927）。声明值超过它直接拒绝：不去分配、也不去解压。
+/// Note: 上界为什么必须在分配之前查，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-wire-codecs-validate-on-receive-only.md
+pub const CHUNK_RAW_MAX: u32 = 512 << 20;
+
 /// 解一个数据块负载，把原始字节追加到 `out`；`comp_len == raw_len` 表示未压缩。
 /// 解压后长度不等于 `raw_len` 时报错。
 pub fn decode_chunk(payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
@@ -171,7 +175,14 @@ pub fn decode_chunk(payload: &[u8], out: &mut Vec<u8>) -> Result<()> {
         return Err(ProtoError::Malformed("数据块长度不足"));
     }
     let comp_len = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
-    let raw_len = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]) as usize;
+    let raw_len = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+    if raw_len > CHUNK_RAW_MAX {
+        return Err(ProtoError::TooLarge {
+            len: u64::from(raw_len),
+            max: u64::from(CHUNK_RAW_MAX),
+        });
+    }
+    let raw_len = raw_len as usize;
     if payload.len() != 8 + comp_len {
         return Err(ProtoError::Malformed("数据块长度不一致"));
     }

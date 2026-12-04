@@ -8,13 +8,17 @@ use crate::{ProtoError, Result};
 pub const REL_MAX: u32 = 4096;
 
 /// 写一个条目头；调用方随后写 `size` 个字节的文件内容。
+///
+/// 发送方向不校验、也不改写 `rel`：`get_begin` 的清单里是什么名字，线上就是什么名字。
+/// 类 Unix 上文件名里带 `:`、`\` 是合法的，参考实现原样发送（py:1117）；
+/// 在这里校验会让含这类文件的目录整批下载失败。校验规则只用于接收方向。
+/// Note: 为什么校验只在接收方向，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-wire-codecs-validate-on-receive-only.md
 pub fn write_entry_header<W: Write + ?Sized>(w: &mut W, rel: &str, size: u64) -> Result<()> {
-    let rel = validate_rel(rel)?.join("/");
     let bytes = rel.as_bytes();
-    let len = u32::try_from(bytes.len()).map_err(|_| ProtoError::Malformed("批量路径过长"))?;
-    if len > REL_MAX {
-        return Err(ProtoError::Malformed("批量路径过长"));
-    }
+    let len = u32::try_from(bytes.len()).map_err(|_| ProtoError::TooLarge {
+        len: bytes.len() as u64,
+        max: u64::from(u32::MAX),
+    })?;
     w.write_all(&len.to_be_bytes())?;
     w.write_all(bytes)?;
     w.write_all(&size.to_be_bytes())?;

@@ -1,5 +1,6 @@
 //! 控制端拨号：直连 `host:port`，或经中继按目标机 ID（spec §7）。实现 `ratdesk_core::client::Dialer`。
 
+use std::fmt;
 use std::io;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::PathBuf;
@@ -11,6 +12,11 @@ use ratdesk_core::server::Conn;
 use ratdesk_proto::relay::{Hello, Reply, Role};
 
 use crate::tls::{connect_tls, tune};
+
+/// 拨号各个环节的上限：建连、写中继握手行、等回包、TLS 握手，每一步读写最多各等这么久。
+/// 参考实现是 `socket.create_connection(timeout=15)`（py:1478、py:1522、py:1832）。
+/// 没有上限的话，对端连上后不回数据，这条连接的线程就一直挂着。
+pub const DIAL_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// 直连。
 #[derive(Debug, Clone)]
@@ -24,7 +30,7 @@ pub struct DirectDialer {
 }
 
 /// 经中继：`relay` 格式 `host[:port[:password]]`（py:1431）。
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RelayDialer {
     pub relay_host: String,
     pub relay_port: u16,
@@ -36,7 +42,25 @@ pub struct RelayDialer {
     pub fingerprint: Arc<Mutex<Option<String>>>,
 }
 
+impl fmt::Debug for RelayDialer {
+    /// 带着中继密码，不能进 Debug 输出。
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RelayDialer")
+            .field("relay_host", &self.relay_host)
+            .field("relay_port", &self.relay_port)
+            .field(
+                "relay_password",
+                &self.relay_password.as_ref().map(|_| "<redacted>"),
+            )
+            .field("ident", &self.ident)
+            .field("known_hosts", &self.known_hosts)
+            .field("trust_new", &self.trust_new)
+            .finish_non_exhaustive()
+    }
+}
+
 /// 解析 `host[:port[:password]]`；端口缺省 47780，密码不能含冒号（py:1431）。
+/// 格式不对时返回 `None`。调用方不要把原始串打进日志：里面可能带着密码。
 pub fn parse_relay(addr: &str) -> Option<(String, u16, Option<String>)> {
     let parts: Vec<&str> = addr.split(':').collect();
     if parts.is_empty() || parts.len() > 3 || parts[0].is_empty() {
@@ -54,6 +78,26 @@ pub fn parse_relay(addr: &str) -> Option<(String, u16, Option<String>)> {
     Some((host, port, password))
 }
 
+/// 带超时的 TCP 连接：逐个尝试解析出来的地址，同参考实现的 `socket.create_connection(timeout=…)`。
+pub fn connect_bounded(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    let addrs = (host, port).to_socket_addrs()?;
+    let mut last = io::Error::new(io::ErrorKind::InvalidInput, "主机名没有解析出地址");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
+}
+
+/// 给握手阶段的读写设上限。握手完成后由上层按连接类型重新设置。
+fn bound_handshake(tcp: &TcpStream, timeout: Duration) -> io::Result<()> {
+    tune(tcp)?;
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))
+}
+
 /// 探测主机是否在线：直连只做 TCP 连接；中继发 `ping`（py:1496）。认证失败按离线处理。
 pub fn probe_direct(host: &str, port: u16) -> bool {
     let Ok(addrs) = (host, port).to_socket_addrs() else {
@@ -66,7 +110,8 @@ pub fn probe_direct(host: &str, port: u16) -> bool {
 
 impl Dialer for DirectDialer {
     fn dial(&self) -> io::Result<Box<dyn Conn>> {
-        let tcp = TcpStream::connect((self.host.as_str(), self.port))?;
+        let tcp = connect_bounded(&self.host, self.port, DIAL_TIMEOUT)?;
+        bound_handshake(&tcp, DIAL_TIMEOUT)?;
         let label = format!("{}:{}", self.host, self.port);
         let (conn, fingerprint) =
             connect_tls(tcp, &self.known_hosts, &label, &self.host, self.trust_new)?;
@@ -81,9 +126,9 @@ impl Dialer for DirectDialer {
 
 impl Dialer for RelayDialer {
     fn dial(&self) -> io::Result<Box<dyn Conn>> {
-        let mut tcp = TcpStream::connect((self.relay_host.as_str(), self.relay_port))?;
-        tune(&tcp)?;
-        let session = random_session();
+        let mut tcp = connect_bounded(&self.relay_host, self.relay_port, DIAL_TIMEOUT)?;
+        bound_handshake(&tcp, DIAL_TIMEOUT)?;
+        let session = random_session()?;
         let hello = Hello {
             role: Role::Client,
             id: self.ident.clone(),
@@ -126,14 +171,36 @@ impl Dialer for RelayDialer {
     }
 }
 
-fn random_session() -> String {
+fn random_session() -> io::Result<String> {
     let mut raw = [0u8; 8];
-    getrandom::fill(&mut raw).expect("系统随机数不可用");
-    ratdesk_proto::hex::encode(&raw)
+    getrandom::fill(&mut raw)
+        .map_err(|error| io::Error::other(format!("系统随机数不可用: {error}")))?;
+    Ok(ratdesk_proto::hex::encode(&raw))
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn debug_output_never_shows_the_relay_password() {
+        let dialer = RelayDialer {
+            relay_host: "relay.example".to_owned(),
+            relay_port: 47780,
+            relay_password: Some("hunter2".to_owned()),
+            ident: "AB12CD".to_owned(),
+            known_hosts: PathBuf::from("known_hosts.json"),
+            trust_new: false,
+            fingerprint: Arc::default(),
+        };
+        let shown = format!("{dialer:?}");
+        assert!(!shown.contains("hunter2"), "{shown}");
+        assert!(shown.contains("<redacted>"), "{shown}");
+    }
 }

@@ -60,6 +60,29 @@ impl Conn for TlsConn {
     }
 }
 
+/// TLS 握手的上限（监听到的连接）。参考实现在握手期是读写各 30 s（py:1346）。
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 以 TLS 服务端身份在 `tcp` 上完成握手；读写最多各等 `timeout`。
+/// 对端连上之后拖着不握完时必须放弃：否则这条连接的线程和套接字会一直占着。
+/// Note: 各层期限怎么分工，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-connection-threads-never-die.md
+pub fn accept_tls(
+    tcp: TcpStream,
+    config: &Arc<rustls::ServerConfig>,
+    timeout: Duration,
+) -> io::Result<TlsConn> {
+    tcp.set_read_timeout(Some(timeout))?;
+    tcp.set_write_timeout(Some(timeout))?;
+    let connection = rustls::ServerConnection::new(Arc::clone(config))
+        .map_err(|e| io::Error::other(format!("TLS 服务端配置失败: {e}")))?;
+    let mut stream = rustls::StreamOwned::new(connection, tcp);
+    stream
+        .conn
+        .complete_io(&mut stream.sock)
+        .map_err(|e| io::Error::new(e.kind(), format!("TLS 握手失败: {e}")))?;
+    Ok(TlsConn::Server(stream))
+}
+
 /// 被控端配置：TLS 1.2+，用已加载的证书；不发会话票据。
 ///
 /// Note: 为什么不能发票据，见

@@ -12,8 +12,8 @@ use ratdesk_core::server::{ServerCtx, handle_connection};
 use ratdesk_proto::auth;
 use ratdesk_proto::relay::{Hello, Reply, Role, read_line, write_line};
 
-use crate::dial::parse_relay;
-use crate::tls::{TlsConn, tune};
+use crate::dial::{DIAL_TIMEOUT, connect_bounded, parse_relay};
+use crate::tls::{accept_tls, tune};
 
 /// 中继里暂存的 client 连接，等 target 来 dial。
 struct Session {
@@ -77,6 +77,8 @@ fn handle_relay(
         &hello.id,
         &hello.auth,
     ) {
+        // 同参考实现：只记角色，不记 auth 值和会话内容（py:1657）。公网中继上的密码爆破靠这行日志才能察觉。
+        eprintln!("中继: 认证失败 ({role})");
         reject(&mut sock, "relay auth failed");
         return Ok(());
     }
@@ -267,7 +269,8 @@ pub fn target_loop(
     tls: Arc<rustls::ServerConfig>,
 ) {
     let Some((host, port, password)) = parse_relay(&relay_addr) else {
-        eprintln!("中继地址格式错误: {relay_addr}");
+        // 原始串里可能带着中继密码，不能打进日志。
+        eprintln!("中继地址格式错误：应为 host[:port[:密码]]，密码里不能有冒号");
         return;
     };
     loop {
@@ -286,7 +289,7 @@ fn register_once(
     ident: &str,
     tls: &Arc<rustls::ServerConfig>,
 ) -> io::Result<()> {
-    let mut sock = TcpStream::connect((host, port))?;
+    let mut sock = connect_bounded(host, port, DIAL_TIMEOUT)?;
     tune(&sock)?;
     let hello = Hello {
         role: Role::Target,
@@ -294,8 +297,10 @@ fn register_once(
         session: String::new(),
         auth: auth::relay_auth(password, "target", "", ident),
     };
+    // 注册连接要一直等 dial 通知，写完 hello 之后不再设读写上限（同参考实现）。
     write_line(&mut sock, &hello).map_err(io::Error::other)?;
     sock.set_read_timeout(None)?;
+    sock.set_write_timeout(None)?;
     loop {
         let line = read_line(&mut sock).map_err(io::Error::other)?;
         let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
@@ -326,8 +331,11 @@ fn dial_back(
     session: &str,
     tls: &Arc<rustls::ServerConfig>,
 ) -> io::Result<()> {
-    let mut sock = TcpStream::connect((host, port))?;
+    let mut sock = connect_bounded(host, port, DIAL_TIMEOUT)?;
     tune(&sock)?;
+    // 参考实现对回拨有 15 s 上限（py:1832）：中继或对端连上之后不回数据，线程和套接字不能一直占着。
+    sock.set_read_timeout(Some(DIAL_TIMEOUT))?;
+    sock.set_write_timeout(Some(DIAL_TIMEOUT))?;
     let hello = Hello {
         role: Role::Dial,
         id: String::new(),
@@ -335,14 +343,7 @@ fn dial_back(
         auth: auth::relay_auth(password, "dial", session, ""),
     };
     write_line(&mut sock, &hello).map_err(io::Error::other)?;
-    let connection = rustls::ServerConnection::new(tls.clone())
-        .map_err(|e| io::Error::other(format!("TLS 服务端配置失败: {e}")))?;
-    let mut stream = rustls::StreamOwned::new(connection, sock);
-    stream
-        .conn
-        .complete_io(&mut stream.sock)
-        .map_err(|e| io::Error::other(format!("TLS 握手失败: {e}")))?;
-    let mut conn = TlsConn::Server(stream);
+    let mut conn = accept_tls(sock, tls, DIAL_TIMEOUT)?;
     handle_connection(ctx, &mut conn, "relay");
     Ok(())
 }

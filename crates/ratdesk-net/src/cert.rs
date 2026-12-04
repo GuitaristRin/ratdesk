@@ -17,7 +17,6 @@ pub enum KeyKind {
 }
 
 /// 已加载的证书与私钥。
-#[derive(Debug)]
 pub struct CertBundle {
     pub cert_der: Vec<u8>,
     /// PKCS#1（Python 端写出的 `RSA PRIVATE KEY`）、PKCS#8（rcgen 新生成）或 SEC1 DER。
@@ -25,6 +24,18 @@ pub struct CertBundle {
     pub key_kind: KeyKind,
     /// `ratdesk_proto::auth::fingerprint(cert_der)`。
     pub fingerprint: String,
+}
+
+impl std::fmt::Debug for CertBundle {
+    /// `key_der` 是私钥本身，不能进 Debug 输出。
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CertBundle")
+            .field("cert_der", &self.cert_der.len())
+            .field("key_der", &"<redacted>")
+            .field("key_kind", &self.key_kind)
+            .field("fingerprint", &self.fingerprint)
+            .finish()
+    }
 }
 
 /// 从数据目录读取证书；两个文件都不存在时才用 rcgen 生成新的（私钥文件权限尽量收紧）。
