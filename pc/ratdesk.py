@@ -58,7 +58,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 # 常量
 # ---------------------------------------------------------------------------
 
-VERSION = "1.18"                     # RatDesk；前身 LANLink（更名于 v3.0 之后）
+VERSION = "1.18.1"                   # RatDesk；前身 LANLink（更名于 v3.0 之后）
 PROTO_VER = 2          # 2 = 远程桌面改为"变化矩形 + 二进制分包"（与 v1 瓦片协议不兼容）
 DEFAULT_PORT = 47777
 CHUNK = 4 * 1024 * 1024            # 4MB 数据分块
@@ -929,10 +929,12 @@ class ServerOps:
             if main_w > view_w * 1.4:
                 max_scale = min(4, max(1, -(-main_w // view_w)))
         use_ack = bool(a.get("ack"))
+        use_jpeg = bool(a.get("jpeg")) and _JPEG_OK
         token = TOKENS.new(mode="desktop", quality=q, fps=DESKTOP_FPS_MAX, mons=mons,
-                           max_scale=max_scale, use_ack=use_ack, sent_seq=0, acked_seq=0)
+                           max_scale=max_scale, use_ack=use_ack, use_jpeg=use_jpeg,
+                           sent_seq=0, acked_seq=0)
         return {"ok": True, "token": token, "quality": q, "monitors": mons,
-                "max_scale": max_scale, "ack": use_ack}
+                "max_scale": max_scale, "ack": use_ack, "jpeg": use_jpeg}
 
     def op_msg(self, a):
         text = str(a.get("text") or "")
@@ -1154,8 +1156,12 @@ def handle_data_conn(tls, peer, hdr):
             pass
 
 
-def handle_conn(tls, peer):
+def handle_conn(tls, peer, on_session_event=None):
     ip = peer[0]
+    authenticated = False
+    def event(kind):
+        if on_session_event is not None:
+            on_session_event(kind)
     try:
         tls.settimeout(30)
         first = recv_msg(tls)
@@ -1163,6 +1169,7 @@ def handle_conn(tls, peer):
             if first.get("op") != "auth1":
                 return
             if not _auth_check_ip(ip):
+                event("auth_locked")
                 send_msg(tls, {"ok": False, "error": "失败次数过多，已临时锁定 %ds" % AUTH_FAIL_LOCK})
                 return
             nc = bytes.fromhex(str(first.get("nc") or ""))
@@ -1171,6 +1178,7 @@ def handle_conn(tls, peer):
                 # 两端协议不同（例如远程桌面帧格式变了）会表现成"连上了但画面出不来"，
                 # 与其让人猜，不如直接拒绝并说清楚
                 _log("拒绝连接 %s：客户端协议 v%s，服务端 v%d" % (ip, cver or "?", PROTO_VER))
+                event("version_mismatch")
                 send_msg(tls, {"ok": False,
                                "error": "控制端协议版本 v%s 与服务端 v%d 不一致，请把两端"
                                         "都更新为同一个 ratdesk.exe（服务端版本 v%s）"
@@ -1187,6 +1195,7 @@ def handle_conn(tls, peer):
             if not hmac.compare_digest(proof_c, str(second.get("proof") or "")):
                 _auth_fail(ip)
                 time.sleep(0.6)
+                event("auth_failed")
                 send_msg(tls, {"ok": False, "error": "密码错误"})
                 _log("认证失败 <- %s" % ip)
                 return
@@ -1195,6 +1204,8 @@ def handle_conn(tls, peer):
             send_msg(tls, {"ok": True, "proof": proof_s,
                            "host": platform.node(), "user": getpass.getuser(),
                            "cwd": ops.sess.cwd, "ver": PROTO_VER, "app": VERSION})
+            authenticated = True
+            event("connected")
             tls.settimeout(1800)
             _log("已连接 %s (%s, 协议 v%s, 客户端 v%s)"
                  % (ip, getpass.getuser(), cver, first.get("app") or "?"))
@@ -1238,6 +1249,8 @@ def handle_conn(tls, peer):
     except Exception as e:
         _log("连接异常 %s: %s" % (ip, e))
     finally:
+        if authenticated:
+            event("disconnected")
         try:
             tls.close()
         except Exception:
@@ -1252,7 +1265,8 @@ ALLOW_NETS = []
 
 
 def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
-          no_exec=False, read_only=False, log_file=None, stop_event=None):
+          no_exec=False, read_only=False, log_file=None, stop_event=None, on_ready=None,
+          on_session_event=None, on_relay_state=None):
     global SERVER_PASSWORD, SERVER_ROOT, SERVER_NOEXEC, SERVER_RO, ALLOW_NETS, LOG_PATH
     SERVER_PASSWORD = password
     SERVER_ROOT = os.path.abspath(root) if root else None
@@ -1286,9 +1300,8 @@ def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
         except Exception as e:
             _log("UPnP 映射失败: %s（可在路由器上手动做端口转发）" % e)
 
-    if relay:
-        threading.Thread(target=_relay_target_loop, args=(relay, ctx, ident), daemon=True).start()
-
+    if stop_event is not None and stop_event.is_set():
+        return
     lsn = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     if os.name == "nt":
         # Windows 的 SO_REUSEADDR 允许两个进程同时绑同一端口，双方互相抢连接，
@@ -1340,9 +1353,15 @@ def serve(listen, port, password, root, relay=None, upnp=False, allow=None,
             except Exception:
                 pass
             return
-        handle_conn(tls, peer)
+        handle_conn(tls, peer, on_session_event)
 
     try:
+        if on_ready is not None and (stop_event is None or not stop_event.is_set()):
+            on_ready(lsn.getsockname()[1], ident, lan_ips() if listen == "0.0.0.0" else [listen])
+        if relay and (stop_event is None or not stop_event.is_set()):
+            threading.Thread(target=_relay_target_loop,
+                             args=(relay, ctx, ident, stop_event, on_relay_state, on_session_event),
+                             daemon=True).start()
         while True:
             if stop_event is not None and stop_event.is_set():
                 break
@@ -1440,8 +1459,12 @@ def _tls_client(raw, label, trust):
     _tune_sock(raw)
     tls = client_ssl_ctx().wrap_socket(raw)
     fp = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()
-    pin_fingerprint(label, fp, trust)
-    return tls
+    try:
+        pin_fingerprint(label, fp, trust)
+        return tls
+    except Exception:
+        tls.close()
+        raise
 
 
 class DirectTransport:
@@ -1560,7 +1583,7 @@ def ident_from_fp(fp):
 
 # ---- 中继服务器（部署在有公网IP的 VPS 上） ----
 
-def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None):
+def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None, stop_event=None, on_ready=None):
     targets = {}
     sessions = {}
     tlock, slock = threading.Lock(), threading.Lock()
@@ -1737,44 +1760,74 @@ def relay_server(listen="0.0.0.0", port=DEFAULT_RELAY_PORT, password=None):
     print("被控端用 --relay 指向本机注册；控制端用 --relay + --id 连接。")
     print("注意：本机只转发 TLS 密文，无法看到会话内容。Ctrl+C 退出。")
     print("=" * 62, flush=True)
+    if stop_event is not None:
+        lsn.settimeout(0.5)
     try:
-        while True:
+        if on_ready is not None:
+            on_ready(lsn.getsockname()[1])
+        while stop_event is None or not stop_event.is_set():
             try:
                 raw, peer = lsn.accept()
+            except socket.timeout:
+                continue
             except OSError:
                 break
             threading.Thread(target=handle, args=(raw,), daemon=True).start()
     except KeyboardInterrupt:
         print("\n中继服务器退出")
+    finally:
+        lsn.close()
 
 
-def _relay_target_loop(relay_addr, ctx, ident):
+def _relay_target_loop(relay_addr, ctx, ident, stop_event=None, on_state=None, on_session_event=None):
     h, rp, rpw = _parse_relay(relay_addr)
-    while True:
+    stop = stop_event or threading.Event()
+    def state(value):
+        if on_state is not None and not stop.is_set():
+            on_state(value)
+    while not stop.is_set():
+        state("connecting")
         try:
-            s = socket.create_connection((h, rp), timeout=15)
-            s.sendall((json.dumps({"role": "target", "id": ident,
-                                   "auth": _relay_auth(rpw, "target", "", ident)})
-                       + "\n").encode("utf-8"))
-            s.settimeout(None)   # 注册后长连接读通知，不能沿用连接阶段的15s超时
-            _log("已注册到中继 %s:%d（本机ID: %s）" % (h, rp, ident))
-            f = s.makefile("rb")
-            for line in f:
-                try:
-                    m = json.loads(line)
-                except Exception:
-                    continue
-                if m.get("op") == "dial":
-                    threading.Thread(target=_relay_dial,
-                                     args=(h, rp, rpw, ctx, str(m.get("session"))),
-                                     daemon=True).start()
-            _log("与中继的连接断开，10 秒后重试")
-        except Exception as e:
-            _log("中继注册失败(%s)，10 秒后重试" % e)
-        time.sleep(10)
+            with socket.create_connection((h, rp), timeout=15) as s:
+                s.sendall((json.dumps({"role": "target", "id": ident,
+                                       "auth": _relay_auth(rpw, "target", "", ident)})
+                           + "\n").encode("utf-8"))
+                # Legacy relays don't ACK registration. Confirm via their existing ping role.
+                if on_state is not None:
+                    import select
+                    deadline = time.monotonic() + 5
+                    while not stop.is_set() and time.monotonic() < deadline:
+                        if select.select([s], [], [], 0.15)[0]:
+                            break
+                        if host_probe({"mode":"relay","relay":relay_addr,"ident":ident}, timeout=1):
+                            state("ready")
+                            break
+                    else:
+                        state("offline")
+                s.settimeout(None)
+                _log("已连接中继 %s:%d" % (h, rp))
+                with s.makefile("rb") as f:
+                    for line in f:
+                        if stop.is_set():
+                            break
+                        try:
+                            m = json.loads(line)
+                        except (ValueError, TypeError):
+                            continue
+                        if m.get("ok") is False:
+                            break
+                        if m.get("op") == "dial":
+                            state("ready")
+                            threading.Thread(target=_relay_dial,
+                                args=(h,rp,rpw,ctx,str(m.get("session")),on_session_event),daemon=True).start()
+        except OSError as e:
+            _log("中继连接失败: %s" % type(e).__name__)
+        state("offline")
+        if stop.wait(10):
+            return
 
 
-def _relay_dial(h, p, rpw, ctx, sess):
+def _relay_dial(h, p, rpw, ctx, sess, on_session_event=None):
     try:
         raw = socket.create_connection((h, p), timeout=15)
         raw.sendall((json.dumps({"role": "dial", "session": sess,
@@ -1784,7 +1837,7 @@ def _relay_dial(h, p, rpw, ctx, sess):
     except Exception as e:
         _log("中继拨入失败: %s" % e)
         return
-    handle_conn(tls, ("relay", 0))
+    handle_conn(tls, ("relay", 0), on_session_event)
 
 
 # ---- UPnP 自动端口映射（供公网直接访问） ----
@@ -1941,20 +1994,174 @@ def wake_wol(mac):
 # ---------------------------------------------------------------------------
 
 TILE = 64                         # 差异检测粒度（像素）
-DESKTOP_FPS_MAX = 30
+DESKTOP_FPS_MAX = 60
 _DESKTOP_CHUNK = 128 * 1024       # 压缩/传输的分块大小：越小流水线重叠得越充分
 _DESKTOP_SYNC_MAX = 192 * 1024    # 不超过这个大小的帧同步压缩，不走线程池
+_JPEG_MIN_RAW = 96 * 1024         # 变化区超过 ~96KB 时改用原生 JPEG（局部小变动继续无损锐利）
 _DEBUG_DT = os.environ.get("RATDESK_DEBUG") == "dt"     # 诊断：把每一帧的调度细节打到 stderr
 _VIEW_DBG = os.environ.get("RATDESK_DEBUG") == "paint"  # 诊断：控制端画面渲染路径（排黑帧用）
 QUALITY_PRESETS = {               # 画质档 → (分辨率缩放倍数, 帧率上限, zlib 级别)
     "auto":   (1, DESKTOP_FPS_MAX, 1),
     "fluent": (2, DESKTOP_FPS_MAX, 1),   # 流畅：半分辨率，带宽/耗时约 1/4
     "hd":     (1, DESKTOP_FPS_MAX, 1),   # 高清：原始分辨率
-    "eco":    (2, 10, 6),                # 省流：公网/中继
+    "eco":    (2, 15, 6),                # 省流：公网/中继
 }
+_JPEG_QUALITY = {"auto": 76, "hd": 84, "fluent": 66, "eco": 48}
 DESKTOP_FPS_DEF = DESKTOP_FPS_MAX  # 兼容旧参数名
 
 _DESKTOP_OK = os.name == "nt"
+_JPEG_OK = False
+
+
+def _init_gdip_jpeg():
+    """Windows 原生 GDI+ 零依赖 JPEG 编解码器（支持子矩形零拷贝直出）。"""
+    global _JPEG_OK
+    if not _DESKTOP_OK:
+        return None
+    try:
+        import ctypes as ct
+        from ctypes import wintypes as wt
+        gdip = ct.windll.gdiplus
+        ole32 = ct.windll.ole32
+        k32 = ct.windll.kernel32
+
+        class _SI(ct.Structure):
+            _fields_ = [("GdiplusVersion", ct.c_uint32), ("DebugEventCallback", ct.c_void_p),
+                        ("SuppressBackgroundThread", wt.BOOL), ("SuppressExternalCodecs", wt.BOOL)]
+
+        class _GUID(ct.Structure):
+            _fields_ = [("Data1", ct.c_ulong), ("Data2", ct.c_ushort),
+                        ("Data3", ct.c_ushort), ("Data4", ct.c_ubyte * 8)]
+
+        class _EP(ct.Structure):
+            _fields_ = [("Guid", _GUID), ("NumberOfValues", ct.c_ulong),
+                        ("Type", ct.c_ulong), ("Value", ct.c_void_p)]
+
+        class _EPs(ct.Structure):
+            _fields_ = [("Count", ct.c_uint), ("Parameter", _EP * 1)]
+
+        class _Rect(ct.Structure):
+            _fields_ = [("X", ct.c_int), ("Y", ct.c_int), ("Width", ct.c_int), ("Height", ct.c_int)]
+
+        class _BD(ct.Structure):
+            _fields_ = [("Width", ct.c_uint), ("Height", ct.c_uint), ("Stride", ct.c_int),
+                        ("PixelFormat", ct.c_int), ("Scan0", ct.c_void_p), ("Reserved", ct.c_void_p)]
+
+        tok = ct.c_void_p()
+        si = _SI(1, None, False, False)
+        if gdip.GdiplusStartup(ct.byref(tok), ct.byref(si), None) != 0:
+            return None
+        gdip.GdipCreateBitmapFromScan0.argtypes = [ct.c_int, ct.c_int, ct.c_int, ct.c_int,
+                                                   ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        gdip.GdipSaveImageToStream.argtypes = [ct.c_void_p, ct.c_void_p,
+                                               ct.POINTER(_GUID), ct.c_void_p]
+        gdip.GdipCreateBitmapFromStream.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        gdip.GdipBitmapLockBits.argtypes = [ct.c_void_p, ct.POINTER(_Rect), ct.c_uint,
+                                            ct.c_int, ct.POINTER(_BD)]
+        gdip.GdipBitmapUnlockBits.argtypes = [ct.c_void_p, ct.POINTER(_BD)]
+        gdip.GdipDisposeImage.argtypes = [ct.c_void_p]
+        ole32.CreateStreamOnHGlobal.argtypes = [ct.c_void_p, wt.BOOL, ct.POINTER(ct.c_void_p)]
+        ole32.GetHGlobalFromStream.argtypes = [ct.c_void_p, ct.POINTER(ct.c_void_p)]
+        k32.GlobalAlloc.restype = ct.c_void_p
+        k32.GlobalAlloc.argtypes = [wt.UINT, ct.c_size_t]
+        k32.GlobalLock.restype = ct.c_void_p
+        k32.GlobalLock.argtypes = [ct.c_void_p]
+        k32.GlobalUnlock.argtypes = [ct.c_void_p]
+
+        clsid_jpg = _GUID(0x557CF401, 0x1A04, 0x11D3,
+                          (ct.c_ubyte * 8)(0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E))
+        enc_qual = _GUID(0x1D5BE4B5, 0xFA4A, 0x452D,
+                         (ct.c_ubyte * 8)(0x9C, 0xDD, 0x5D, 0xB3, 0x51, 0x05, 0xE7, 0xEB))
+        seek_t = ct.WINFUNCTYPE(ct.c_long, ct.c_void_p, ct.c_int64, ct.c_uint32, ct.POINTER(ct.c_uint64))
+        rel_t = ct.WINFUNCTYPE(ct.c_ulong, ct.c_void_p)
+
+        def encode_rect(cur_buf, stride, x, y, w, h, quality=76):
+            bmp = ct.c_void_p()
+            stm = ct.c_void_p()
+            try:
+                base = ct.addressof(cur_buf) + y * stride + x * 4
+                if gdip.GdipCreateBitmapFromScan0(w, h, stride, 0x22009, base, ct.byref(bmp)) != 0:
+                    return None
+                if ole32.CreateStreamOnHGlobal(None, True, ct.byref(stm)) != 0:
+                    return None
+                qv = ct.c_ulong(max(25, min(95, int(quality))))
+                ep = _EPs()
+                ep.Count = 1
+                ep.Parameter[0].Guid = enc_qual
+                ep.Parameter[0].NumberOfValues = 1
+                ep.Parameter[0].Type = 4
+                ep.Parameter[0].Value = ct.addressof(qv)
+                if gdip.GdipSaveImageToStream(bmp, stm, ct.byref(clsid_jpg), ct.byref(ep)) != 0:
+                    return None
+                hg = ct.c_void_p()
+                if ole32.GetHGlobalFromStream(stm, ct.byref(hg)) != 0:
+                    return None
+                vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                pos = ct.c_uint64(0)
+                seek_t(vtbl[5])(stm, 0, 1, ct.byref(pos))
+                if pos.value <= 0:
+                    return None
+                ptr = k32.GlobalLock(hg)
+                if not ptr:
+                    return None
+                try:
+                    return ct.string_at(ptr, pos.value)
+                finally:
+                    k32.GlobalUnlock(hg)
+            finally:
+                if bmp.value:
+                    gdip.GdipDisposeImage(bmp)
+                if stm.value:
+                    vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                    rel_t(vtbl[2])(stm)
+
+        def decode_bgrx(jpg_bytes, expect_w, expect_h):
+            n = len(jpg_bytes)
+            hg = k32.GlobalAlloc(0x0002, n)
+            if not hg:
+                return None
+            ptr = k32.GlobalLock(hg)
+            if not ptr:
+                return None
+            ct.memmove(ptr, jpg_bytes, n)
+            k32.GlobalUnlock(hg)
+            stm = ct.c_void_p()
+            bmp = ct.c_void_p()
+            try:
+                if ole32.CreateStreamOnHGlobal(hg, True, ct.byref(stm)) != 0:
+                    return None
+                if gdip.GdipCreateBitmapFromStream(stm, ct.byref(bmp)) != 0:
+                    return None
+                rc = _Rect(0, 0, expect_w, expect_h)
+                bd = _BD()
+                if gdip.GdipBitmapLockBits(bmp, ct.byref(rc), 1, 0x22009, ct.byref(bd)) != 0:
+                    return None
+                try:
+                    row_bytes = expect_w * 4
+                    if bd.Stride == row_bytes:
+                        return ct.string_at(bd.Scan0, row_bytes * expect_h)
+                    out = bytearray(row_bytes * expect_h)
+                    for yy in range(expect_h):
+                        out[yy * row_bytes:(yy + 1) * row_bytes] = ct.string_at(
+                            bd.Scan0 + yy * bd.Stride, row_bytes)
+                    return bytes(out)
+                finally:
+                    gdip.GdipBitmapUnlockBits(bmp, ct.byref(bd))
+            finally:
+                if bmp.value:
+                    gdip.GdipDisposeImage(bmp)
+                if stm.value:
+                    vtbl = ct.cast(ct.cast(stm, ct.POINTER(ct.c_void_p))[0], ct.POINTER(ct.c_void_p))
+                    rel_t(vtbl[2])(stm)
+
+        _JPEG_OK = True
+        return tok, encode_rect, decode_bgrx
+    except Exception:
+        _JPEG_OK = False
+        return None
+
+
+_GDIP_JPEG = _init_gdip_jpeg()
 
 
 def _probe_x11():
@@ -2074,7 +2281,7 @@ if _DESKTOP_OK:
                     return None
                 _gdi32.SelectObject(md, hdib)
                 sg.update(md=md, hdib=hdib, arr=None, w=vw, h=vh, t=0.0)
-            if now - sg["t"] > 0.012:
+            if now - sg["t"] > 0.006:
                 ok = 0
                 src = None
                 hdc = self._screen_dc()
@@ -3894,11 +4101,23 @@ def _zpool():
     return _ZPOOL
 
 
-def _frame_header(sw, sh, scale, rects, full, nchunk, raw_total):
+def _frame_header(sw, sh, scale, rects, full, nchunk, raw_total, jpeg=False):
+    flags = (1 if full else 0) | (2 if jpeg else 0)
     return b"".join([
-        struct.pack(">BHHBBH", 2, sw, sh, 1 if full else 0, scale, len(rects)),
+        struct.pack(">BHHBBH", 2, sw, sh, flags, scale, len(rects)),
         b"".join([struct.pack(">HHHH", *r) for r in rects]),
         struct.pack(">II", nchunk, raw_total)])
+
+
+def _send_jpeg_frame(tls, sw, sh, scale, rect, jpg, full):
+    """发送单矩形 JPEG 帧（flags bit1=1，nrect=1，nchunk=1，头与载荷一次 sendall）。"""
+    n = len(jpg)
+    head = _frame_header(sw, sh, scale, [rect], full, 1, n, jpeg=True)
+    blob = b"".join([struct.pack(">I", len(head)), head,
+                     struct.pack(">III", n + 8, n, n), jpg])
+    t_s0 = time.perf_counter()
+    tls.sendall(blob)
+    return len(blob), time.perf_counter() - t_s0
 
 
 def _send_frame(tls, sw, sh, scale, rects, raw, full, level):
@@ -4005,8 +4224,10 @@ def desktop_stream_loop(tls, rec):
         ack_ev = rec.setdefault("ack_ev", threading.Event())
         ev_q = rec.setdefault("stream_events", queue.Queue())
         use_ack = bool(rec.get("use_ack"))
+        use_jpeg = bool(rec.get("use_jpeg")) and (_GDIP_JPEG is not None)
         sent_seq = 0
-        max_inflight = 2           # 在途帧窗口：满管线同时把排队延迟锁死在 1~2 帧内
+        max_inflight = 3           # 在途帧窗口：3 帧既能跑满 30~60fps 管线，又严格锁死排队延迟
+        auto_jq = _JPEG_QUALITY["auto"]
         grab = _Grabber()
         mons = rec.get("mons") or _monitors_or_default()
         if not mons:                              # 理论上不会发生，防御性兜底
@@ -4136,7 +4357,7 @@ def desktop_stream_loop(tls, rec):
                 t0 = time.perf_counter()
                 t_grab = 0.0
             t_grab = time.perf_counter() - t0
-            t_hot = t0 + 0.016                      # 抓屏实际是在等垂直同步，约 16.7ms 一次
+            t_hot = t0 + (0.010 if fps_max >= 60 else 0.016)   # 追帧节拍匹配 60Hz/30Hz 合成周期
             rec["cur_scale"] = scale                # 输入注入换算虚拟屏坐标要用
             if _DEBUG_DT:
                 print("[DT] %.6f trig=%d wait=%.1f grab=%.1f"
@@ -4186,21 +4407,45 @@ def desktop_stream_loop(tls, rec):
             active_until = time.perf_counter() + 0.15       # 画面还在动：保持连续抓屏
             stride = sw * 4
             t_diff = time.perf_counter() - t0
-            raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
-            t_ext = time.perf_counter() - t0
-            nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
+            changed_bytes = sum(r[2] * r[3] for r in rects) * 4
+            jpg_sent = False
+            if use_jpeg and changed_bytes >= _JPEG_MIN_RAW:
+                # 大面积变化（滚动/拖窗/视频/全帧）：用 Windows 原生 GDI+ 零拷贝直出 JPEG，
+                # 体积比无损 zlib 小 15~25 倍、安卓端硬件加速 5ms 直解，把帧率从 7~10fps 拉到 30~60fps
+                bx0 = min(r[0] for r in rects)
+                by0 = min(r[1] for r in rects)
+                bx1 = max(r[0] + r[2] for r in rects)
+                by1 = max(r[1] + r[3] for r in rects)
+                bw, bh = bx1 - bx0, by1 - by0
+                if bw >= 32 and bh >= 32:
+                    jq = auto_jq if q == "auto" else _JPEG_QUALITY.get(q, 76)
+                    jpg = _GDIP_JPEG[1](cur, stride, bx0, by0, bw, bh, jq)
+                    if jpg:
+                        t_ext = time.perf_counter() - t0
+                        nbytes, t_send = _send_jpeg_frame(tls, sw, sh, scale, (bx0, by0, bw, bh), jpg, full)
+                        jpg_sent = True
+            if not jpg_sent:
+                raw = b"".join([_extract_rect(cur, stride, *r) for r in rects])
+                t_ext = time.perf_counter() - t0
+                nbytes, t_send = _send_frame(tls, sw, sh, scale, rects, raw, full, level)
             sent_seq += 1
             rec["sent_seq"] = sent_seq
             t_proc = time.perf_counter() - t0
             t_enc = t_proc - t_send               # 编码耗时（不含网络发送）
             rec["stat"] = {"ms": t_proc * 1000, "enc": t_enc * 1000,
                            "send": t_send * 1000, "scale": scale,
-                           "rects": len(rects), "bytes": nbytes}
+                           "rects": len(rects), "bytes": nbytes, "jpeg": jpg_sent}
             # 链路是否跟不上：一帧的发送比帧周期还长，或在途帧达到窗口上限，说明对端/链路来不及消化，
             # 这时再按帧率上限猛灌只会让"输入→画面"延迟越堆越高（实测 p90 312ms）。
             inflight = (sent_seq - rec.get("acked_seq", 0)) if use_ack else 0
             link_behind = (t_send > budget) or (inflight >= max_inflight)
             rec["link_behind"] = link_behind
+            if q == "auto" and jpg_sent:
+                # 链路吃紧时动态微调 JPEG 质量（76 → 52）保帧率，流畅后再平滑回升
+                if t_send > 0.022 or inflight >= max_inflight:
+                    auto_jq = max(52, auto_jq - 4)
+                elif t_send < 0.008 and inflight <= 1 and auto_jq < _JPEG_QUALITY["auto"]:
+                    auto_jq = min(_JPEG_QUALITY["auto"], auto_jq + 2)
             if _DEBUG_DT:
                 print("[DT]     发帧 rects=%d %.0fKB 合计=%.1fms scale=%d (抓屏 %.1f 差分 %.1f 提取 %.1f 发送 %.1f)"
                       % (len(rects), nbytes / 1024, t_proc * 1000, scale,
@@ -5574,7 +5819,7 @@ class DesktopSession:
     INPUT_OPS = ("mm", "mr", "md", "mu", "wh", "whh", "kd", "ku", "pad")
 
     def __init__(self, cli, quality="auto", clip_sync=True):
-        r = cli.call("desktop_begin", quality=quality, ack=True)
+        r = cli.call("desktop_begin", quality=quality, ack=True, jpeg=_JPEG_OK)
         self.cli = cli
         self.token = r["token"]
         self.quality = r.get("quality") or quality
@@ -5663,6 +5908,7 @@ class DesktopSession:
         """读入一帧：帧头 + nchunk 个数据块。每收到一块就丢给线程池解压，与后续块的接收重叠。"""
         (_t, sw, sh, flags, scale, nrect) = struct.unpack_from(">BHHBBH", head, 0)
         full = bool(flags & 1)
+        is_jpeg = bool(flags & 2)
         rects = [struct.unpack_from(">HHHH", head, 9 + i * 8) for i in range(nrect)]
         nch, raw_total = struct.unpack_from(">II", head, 9 + nrect * 8)
         if nch > 65536 or raw_total > (512 << 20):
@@ -5696,6 +5942,13 @@ class DesktopSession:
             raw = parts[0].result() if isinstance(parts[0], Future) else parts[0]
         else:
             raw = b"".join([p.result() if isinstance(p, Future) else bytes(p) for p in parts])
+        if is_jpeg:
+            if not _GDIP_JPEG or not rects:
+                raise ValueError("收到 JPEG 帧但本端解码器不可用")
+            rx, ry, rw, rh = rects[0]
+            raw = _GDIP_JPEG[2](bytes(raw), rw, rh)
+            if raw is None:
+                raise ValueError("JPEG 帧解码失败")
         with self.lock:
             if self.buf is None or (sw, sh) != (self.w, self.h):
                 self.w, self.h = sw, sh
@@ -6779,6 +7032,305 @@ def _dpapi_decrypt(s):
         return ""
 
 
+class HostBookError(Exception):
+    """稳定的 UI 错误编号，不把原始文件、密码或内部堆栈返回给 WebView。"""
+
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+def _host_revision(stat):
+    return "%s:%s:%s" % (stat.st_mtime_ns, stat.st_size, stat.st_ino)
+
+
+def _hostbook_read(path):
+    """严格读取：损坏文件不能被当成空主机簿并覆盖。"""
+    try:
+        with open(path, encoding="utf-8") as f:
+            items = json.load(f)
+            revision = _host_revision(os.fstat(f.fileno()))
+    except FileNotFoundError:
+        return [], "missing"
+    except (OSError, ValueError, UnicodeError):
+        raise HostBookError("storage")
+    if not isinstance(items, list) or any(
+            not isinstance(x, dict) or not isinstance(x.get("name"), str)
+            or not x["name"] for x in items):
+        raise HostBookError("storage")
+    names = [item["name"] for item in items]
+    if len(names) != len(set(names)):
+        raise HostBookError("storage")
+    return items, revision
+
+
+def _hostbook_write(path, items):
+    """与旧 Tkinter 主机簿共享的原子写入，目录内临时文件不会留下半个 JSON。"""
+    directory = os.path.dirname(os.path.abspath(path))
+    pending = None
+    try:
+        os.makedirs(directory, exist_ok=True)
+        with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory,
+                                         prefix=".hosts-", suffix=".tmp", delete=False) as f:
+            pending = f.name
+            json.dump(items, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(pending, path)
+        pending = None
+    except (OSError, ValueError, UnicodeError):
+        raise HostBookError("storage")
+    finally:
+        if pending:
+            try:
+                os.unlink(pending)
+            except FileNotFoundError:
+                pass
+
+
+def _host_public_relay(value):
+    # 旧版 relay 字段可附带明文中继密码；绝不将第三段传入 Vue。
+    parts = str(value or "").split(":", 2)
+    if not parts[0] or "@" in parts[0] or "/" in parts[0]:
+        return ""
+    return ":".join(parts[:2]) if len(parts) > 1 and parts[1].isdigit() else parts[0]
+
+
+def _host_public(item):
+    name = item["name"]
+    host = str(item.get("host") or "")
+    if "@" in host or "://" in host:
+        host = ""
+    port = item.get("port")
+    platform_value = item.get("platform", "other")
+    return {"id": name, "name": name,
+            "platform": platform_value if platform_value in ("windows", "linux") else "other",
+            "mode": "relay" if item.get("mode") == "relay" else "direct",
+            "host": host, "port": port if type(port) is int and 1 <= port <= 65535 else DEFAULT_PORT,
+            "relay": _host_public_relay(item.get("relay")), "ident": str(item.get("ident") or ""),
+            "online": None}
+
+
+def _host_draft(value):
+    if not isinstance(value, dict):
+        raise HostBookError("invalid")
+    def field(key, limit, required=False):
+        text = value.get(key, "")
+        if not isinstance(text, str):
+            raise HostBookError("invalid")
+        text = text.strip()
+        if len(text) > limit or (required and not text) or any(ord(c) < 32 for c in text):
+            raise HostBookError("invalid")
+        return text
+
+    name = field("name", 64, True)
+    mode = value.get("mode")
+    platform_value = value.get("platform", "other")
+    if mode not in ("direct", "relay") or platform_value not in ("windows", "linux", "other"):
+        raise HostBookError("invalid")
+    item = {"name": name, "mode": mode, "platform": platform_value,
+            "host": "", "port": DEFAULT_PORT, "relay": "", "ident": ""}
+    if mode == "direct":
+        host = field("host", 200, True)
+        port = value.get("port")
+        if any(c.isspace() for c in host) or "@" in host or "/" in host or type(port) is not int or not (1 <= port <= 65535):
+            raise HostBookError("invalid")
+        item.update(host=host, port=port)
+    else:
+        relay = field("relay", 200, True)
+        ident = field("ident", 80, True).upper()
+        parts = relay.split(":")
+        # 中继密码由原生界面处理；新 UI 只处理 host[:port] 元数据。
+        if (len(parts) > 2 or not parts[0] or "/" in relay or "@" in relay
+                or any(c.isspace() for c in relay)
+                or (len(parts) == 2 and (not parts[1].isdigit() or not 1 <= int(parts[1]) <= 65535))):
+            raise HostBookError("invalid")
+        item.update(relay=relay, ident=ident)
+    return item
+
+
+def hostbook_request(path, request, native_busy=False):
+    """本地 UI 适配层：只读写主机簿元数据；不解密、不探测、不建立远程连接。"""
+    if not isinstance(request, dict) or request.get("op") not in ("list", "add", "update", "remove"):
+        raise HostBookError("invalid")
+    op = request["op"]
+    items, revision = _hostbook_read(path)
+    changed = None
+    if op != "list":
+        if native_busy:
+            raise HostBookError("native_busy")
+        if request.get("revision") != revision:
+            raise HostBookError("stale")
+        existing_id = request.get("id")
+        index = next((i for i, item in enumerate(items) if item["name"] == existing_id), -1)
+        if op in ("update", "remove") and index < 0:
+            raise HostBookError("missing")
+        if op == "remove":
+            items.pop(index)
+        else:
+            draft = _host_draft(request.get("draft"))
+            if any(item["name"] == draft["name"] and (op == "add" or i != index)
+                   for i, item in enumerate(items)):
+                raise HostBookError("duplicate")
+            if op == "update":
+                old = items[index]
+                # 保留未知元数据；只有目标完全不变时才保留原密码/中继凭据。
+                public = _host_public(old)
+                same_target = (draft["mode"] == public["mode"] and
+                    ((draft["mode"] == "direct" and draft["host"] == public["host"] and draft["port"] == public["port"]) or
+                     (draft["mode"] == "relay" and draft["relay"] == public["relay"] and draft["ident"] == public["ident"])))
+                merged = dict(old)
+                merged.update(draft)
+                merged["password"] = old.get("password", "") if same_target else ""
+                if same_target and draft["mode"] == "relay":
+                    merged["relay"] = old.get("relay", draft["relay"])
+                items[index] = merged
+            else:
+                draft["password"] = ""
+                items.append(draft)
+            changed = draft["name"]
+        _hostbook_write(path, items)
+        items, revision = _hostbook_read(path)
+    return {"devices": [_host_public(item) for item in items], "revision": revision,
+            "nativeBusy": bool(native_busy), "changedId": changed, "version": VERSION}
+
+
+def _release_ui_instance(handle):
+    if handle is None:
+        return
+    if os.name == "nt":
+        import ctypes
+        ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(handle))
+    else:
+        handle.close()
+
+
+def ui_share_main():
+    """由桌面宿主持有的标准输入管道控制共享生命周期；无独立 GUI、无自动启动。
+    首行是端口和临时密码；关闭管道即停止。标准输出先返回就绪/错误，随后只发送脱敏会话状态。
+    """
+    import contextlib
+    wire = sys.stdout
+    reported = False
+    def report(value):
+        nonlocal reported
+        if not reported:
+            reported = True
+            print(json.dumps(value, ensure_ascii=True), file=wire, flush=True)
+
+    try:
+        raw = sys.stdin.buffer.readline(4097)
+        if len(raw) > 4096:
+            raise ValueError("oversize")
+        req = json.loads(raw.decode("utf-8"))
+        if not isinstance(req, dict) or not {"port", "password"} <= set(req) or set(req) - {"port", "password", "relay", "relayPassword"}:
+            raise ValueError("fields")
+        port, password = req["port"], req["password"]
+        relay = req.get("relay", "")
+        relay_pw = req.get("relayPassword", "")
+        if not isinstance(relay, str) or not isinstance(relay_pw, str) or len(relay) > 200 or len(relay_pw) > 128:
+            raise ValueError("relay")
+        if relay:
+            if any(c.isspace() for c in relay) or any(c in relay for c in "/@") or len(relay.split(":")) > 2 or ":" in relay_pw:
+                raise ValueError("relay")
+            host, relay_port, _ = _parse_relay(relay)
+            if not host or not 1 <= relay_port <= 65535:
+                raise ValueError("relay")
+            if os.environ.get("RATDESK_SHARE_TEST_LOOPBACK") == "1" and host not in ("127.0.0.1", "localhost"):
+                raise ValueError("relay")
+            relay = "%s:%d:%s" % (host,relay_port,relay_pw)
+        if type(port) is not int or not 1 <= port <= 65535:
+            raise ValueError("port")
+        if not isinstance(password, str) or not 16 <= len(password) <= 128 or any(ord(c) < 32 for c in password):
+            raise ValueError("password")
+    except (ValueError, UnicodeError):
+        report({"ok": False, "error": "invalid"})
+        return 2
+
+    stop = threading.Event()
+    def watch_parent():
+        try:
+            # os.read avoids a buffered stdin lock at interpreter shutdown.
+            os.read(sys.stdin.fileno(), 1)
+        except OSError:
+            pass
+        finally:
+            stop.set()
+    thread = threading.Thread(target=watch_parent, daemon=True)
+    thread.start()
+    listen = os.environ.get("RATDESK_SERVE_LISTEN", "0.0.0.0")
+    def ready(actual_port, ident, ips):
+        if not stop.is_set():
+            report({"ok": True, "port": actual_port, "ident": ident, "ips": ips, "relayEnabled": bool(relay)})
+    activity_lock = threading.Lock()
+    clients = 0
+    def session_event(kind):
+        nonlocal clients
+        with activity_lock:
+            if kind == "connected":
+                clients += 1
+            elif kind == "disconnected":
+                clients = max(0, clients - 1)
+            if stop.is_set():
+                return
+            try:
+                # Local stdio only: no addresses, names, credentials or raw errors.
+                print(json.dumps({"event": kind, "clients": clients}), file=wire, flush=True)
+            except OSError:
+                stop.set()
+
+    def relay_event(state):
+        with activity_lock:
+            if not stop.is_set():
+                try:
+                    print(json.dumps({"relay": state}), file=wire, flush=True)
+                except OSError:
+                    stop.set()
+    try:
+        # Explicitly opted-in relay; no automatic UPnP or firewall changes.
+        with contextlib.redirect_stdout(sys.stderr):
+            serve(listen, port, password, None, relay=relay or None, stop_event=stop, on_ready=ready,
+                  on_session_event=session_event, on_relay_state=relay_event)
+        if not reported:
+            report({"ok": False, "error": "share_start"})
+        return 0
+    except SystemExit as e:
+        report({"ok": False, "error": "port_busy" if e.code == 1 else "share_start"})
+        return 1
+    except ssl.SSLError:
+        report({"ok": False, "error": "share_cert"})
+        return 1
+    except (OSError, ValueError, RuntimeError):
+        report({"ok": False, "error": "share_start"})
+        return 1
+
+
+def ui_hosts_main():
+    """单次进程内 JSON RPC，仅标准输入输出；不提供网络服务。"""
+    handle = None
+    result = None
+    try:
+        raw = sys.stdin.buffer.read(65537)
+        if len(raw) > 65536:
+            raise HostBookError("invalid")
+        request = json.loads(raw.decode("utf-8"))
+        handle, first = _acquire_single_instance()
+        # Windows 上获取互斥句柄失败时只读，拒绝写入，防止与原生 GUI 并发覆盖。
+        busy = not first or (os.name == "nt" and not handle)
+        result = {"ok": True, "snapshot": hostbook_request(HOSTS_PATH, request, busy)}
+    except HostBookError as e:
+        result = {"ok": False, "error": e.code}
+    except (ValueError, UnicodeError):
+        result = {"ok": False, "error": "invalid"}
+    except OSError:
+        result = {"ok": False, "error": "storage"}
+    finally:
+        _release_ui_instance(handle)
+    # ASCII JSON 兼容 Windows shell 的多种编码，不输出敏感日志。
+    print(json.dumps(result, ensure_ascii=True), flush=True)
+    return 0
+
+
 class HostStore:
     """连接簿：hosts.json（密码 DPAPI 加密）。"""
 
@@ -6794,9 +7346,7 @@ class HostStore:
                       file=sys.stderr, flush=True)
 
     def save(self):
-        os.makedirs(DATA_DIR, exist_ok=True)
-        with open(HOSTS_PATH, "w", encoding="utf-8") as f:
-            json.dump(self.items, f, ensure_ascii=False, indent=1)
+        _hostbook_write(HOSTS_PATH, self.items)
 
     def upsert(self, rec):
         for i, it in enumerate(self.items):
@@ -9578,7 +10128,7 @@ def main():
             _show_console(hwnd)
             print("图形界面启动失败(%s)，进入文本菜单。" % e)
             return _menu()
-    if argv[0] not in ("serve", "connect", "relay", "gui", "menu", "shortcut", "stop",
+    if argv[0] not in ("serve", "connect", "relay", "gui", "menu", "shortcut", "stop", "ui-hosts", "ui-share",
                        "-h", "--help"):
         argv.insert(0, "connect")
 
@@ -9623,6 +10173,8 @@ def main():
     psc.add_argument("--only-desktop", action="store_true", help="只创建桌面快捷方式")
 
     sub.add_parser("gui", help="图形界面")
+    sub.add_parser("ui-hosts", help="本地 Vue 主机簿 IPC（JSON 标准输入输出）")
+    sub.add_parser("ui-share", help="桌面宿主管理的本机共享（标准输入管道生命周期）")
     sub.add_parser("menu", help="文本菜单")
 
     pst = sub.add_parser("stop", help="停止本机的 RatDesk 被控端（只动 RatDesk 自己）")
@@ -9670,6 +10222,12 @@ def main():
 
     if a.mode == "gui":
         return gui_main()
+
+    if a.mode == "ui-hosts":
+        return ui_hosts_main()
+
+    if a.mode == "ui-share":
+        return ui_share_main()
 
     if a.mode == "stop":
         print("只停止 RatDesk 自己的被控端进程；不会关闭其他任何程序。")

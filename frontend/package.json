@@ -1,0 +1,30 @@
+{
+  "name": "ratdesk-vue",
+  "version": "0.2.4",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite --host 127.0.0.1",
+    "build": "vue-tsc --noEmit && vite build && node scripts/offline.mjs",
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:ui": "node tests/preview.mjs",
+    "desktop:build": "node scripts/build-native.mjs",
+    "test:desktop": "node tests/desktop-preview.mjs",
+    "test:motion": "node tests/motion.mjs",
+    "test:remote": "node tests/remote-preview.mjs",
+    "icon:generate": "node scripts/generate-icon.mjs"
+  },
+  "dependencies": {
+    "vue": "3.5.46",
+    "lucide-vue-next": "0.468.0",
+    "motion-v": "2.13.0",
+    "reka-ui": "2.11.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue": "6.0.11",
+    "vite": "7.3.8",
+    "vue-tsc": "3.3.14",
+    "typescript": "5.9.3",
+    "playwright-core": "1.56.1"
+  }
+}
