@@ -124,7 +124,12 @@ impl rustls::server::ResolvesServerCert for StaticResolver {
     }
 }
 
-/// 控制端配置：握手时按 `known_hosts` 校验指纹；首次连接是否信任由 `trust_new` 决定。
+/// 控制端配置：握手时按 `known_hosts` 只读校验指纹；首次连接是否允许继续由 `trust_new` 决定。
+///
+/// 握手期回调绝不落盘：只有在整个 TLS 握手（含签名验证）成功之后，才由调用方（如 [`connect_tls`]）
+/// 调用 [`tofu::record`] 持久化指纹。
+/// Note: 为什么不在 `verify_server_cert` 里直接写盘，见
+/// .agents/notes/implemented/bug-fix/2026-12-09-rust-tofu-persists-only-after-handshake.md
 pub fn client_config(
     known_hosts: &Path,
     label: &str,
@@ -175,6 +180,9 @@ pub fn connect_tls(
         .and_then(|certs| certs.first())
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "对端没有证书"))?;
     let fingerprint = ratdesk_proto::auth::fingerprint(cert.as_ref());
+    // 只有 TLS 握手（含 CertificateVerify 签名校验）全部通过后，才把首次见到的指纹原子落盘，
+    // 避免无私钥的伪造证书或失败握手污染 known_hosts.json。
+    tofu::record(known_hosts, label, &fingerprint)?;
     Ok((TlsConn::Client(stream), fingerprint))
 }
 
@@ -196,7 +204,7 @@ impl ServerCertVerifier for ToFuVerifier {
         _now: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
         let fingerprint = ratdesk_proto::auth::fingerprint(end_entity.as_ref());
-        match tofu::check(&self.known_hosts, &self.label, &fingerprint, self.trust_new) {
+        match tofu::verify(&self.known_hosts, &self.label, &fingerprint, self.trust_new) {
             Ok(tofu::Verdict::Mismatch { recorded }) => Err(Error::General(format!(
                 "证书指纹与记录不一致（记录 {recorded}，当前 {fingerprint}）"
             ))),

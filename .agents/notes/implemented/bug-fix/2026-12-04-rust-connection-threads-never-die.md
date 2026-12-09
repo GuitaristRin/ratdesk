@@ -17,7 +17,7 @@
 1. **令牌签发返回错误。** `Tokens::issue` 签名是 `io::Result<String>`；`getrandom` 失败时回 `系统随机数不可用: <原因>`，由操作层转成 `{"ok":false,...}`。`ops.rs` 里所有 `ctx.tokens.issue(...)` 调用点都用 `?`。不要恢复 `expect`：这是外部环境问题，不是程序错误。
 2. **目录遍历用显式栈。** `ops::walk` 用一个 `Vec<WalkFrame>`（目录 + 未处理的条目迭代器）逐层推进：父目录先压回栈，子目录压在它上面，保证深度优先、访问顺序和递归版一致。以后加遍历功能也用这个栈，不要改回递归、也不要对目录链接递归（见 fs 语义笔记）。
 3. **握手有期限。** `ratdesk-net` 的 `accept_tls(tcp, config, timeout)` 在握手前设读写超时；监听路径用 `HANDSHAKE_TIMEOUT = 30 s`（同参考实现 py:1346）。握手完成后连接交给 `server::handle_connection`，它会按阶段重设超时（首条消息 30 s、认证后 1800 s、数据连接 600 s），所以握手的 30 s 不会残留到会话里。
-4. **拨号每一段都有期限。** `connect_bounded` 逐个地址用 `connect_timeout(DIAL_TIMEOUT = 15 s)`（同参考实现 `create_connection(timeout=15)`）；中继注册、回拨的握手读写也是 15 s；注册成功后要一直等 `dial` 通知，这时把读写期限清掉（`None`），否则空闲的注册连接会被 15 s 掐断。清期限的位置在 `register_once` 写完 hello 之后，不要提前。
+4. **拨号每一段都有期限，且中继注册显式透出拒绝原因。** `connect_bounded` 逐个地址用 `connect_timeout(DIAL_TIMEOUT = 15 s)`（同参考实现 `create_connection(timeout=15)`）；`register_once` 在写注册 hello 前同样显式设置 `DIAL_TIMEOUT` 读写超时（`connect_bounded` 不会为返回的 `TcpStream` 自动设读写超时），写完 hello 后再清掉期限（`None`），否则空闲的注册连接会被 15 s 掐断；收到中继返回的 `{"ok":false,"error":...}` 时直接把拒绝原因（如 `relay auth failed` / `id already online`）作为错误返回，不再吞成「连接被对端关闭」。回拨 `dial_back` 的握手读写同样为 15 s。
 5. **这些期限互不替代。** 握手期限只保护「握手完成」，会话期的期限由 `conn.set_timeout` 按阶段设置；给某一层加期限时，确认下一层会在合适的时候重设。
 
 ### 正确做法
@@ -52,6 +52,7 @@
 
 - `cargo test -p ratdesk-core --lib`：`walk_does_not_recurse_into_the_thread_stack`（3000 层、128 KiB 线程栈；同形状的递归实现约 160 层就溢出，见问题一节）。
 - `cargo test -p ratdesk-core --test server_wp2`、`--test contracts`：全部通过（`issue` 的调用点已改）。
+- `cargo test -p ratdesk-net --lib`：`relay::tests::register_once_surfaces_relay_rejection_reason`。
 - `cargo test -p ratdesk-net --test net_units`：`tls_handshake_gives_up_when_the_peer_stays_silent`（对端连上不说话，300 ms 的期限必须生效，且总耗时 < 5 s）。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`
 

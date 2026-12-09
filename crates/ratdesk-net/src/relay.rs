@@ -291,6 +291,9 @@ fn register_once(
 ) -> io::Result<()> {
     let mut sock = connect_bounded(host, port, DIAL_TIMEOUT)?;
     tune(&sock)?;
+    // 写注册 hello 也受 15 s 期限保护（connect_bounded 只设建连超时，不设读写超时）。
+    sock.set_read_timeout(Some(DIAL_TIMEOUT))?;
+    sock.set_write_timeout(Some(DIAL_TIMEOUT))?;
     let hello = Hello {
         role: Role::Target,
         id: ident.to_owned(),
@@ -306,6 +309,13 @@ fn register_once(
         let Ok(reply) = serde_json::from_str::<Reply>(&line) else {
             continue;
         };
+        if reply.ok == Some(false) {
+            let reason = reply.error.unwrap_or_else(|| "未知错误".to_owned());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("中继拒绝注册: {reason}"),
+            ));
+        }
         if reply.op.as_deref() == Some("dial") {
             let Some(session) = reply.session else {
                 continue;
@@ -346,4 +356,150 @@ fn dial_back(
     let mut conn = accept_tls(sock, tls, DIAL_TIMEOUT)?;
     handle_connection(ctx, &mut conn, "relay");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+    use std::sync::mpsc;
+
+    use ratdesk_core::clock::SystemClock;
+    use ratdesk_core::desktop::DesktopRegistry;
+    use ratdesk_core::fs::{Fs, Meta, ReadSeek, WriteSeek};
+    use ratdesk_core::lockout::Lockout;
+    use ratdesk_core::platform::{ExecOutput, PResult, Platform, PlatformError, System};
+    use ratdesk_core::server::ServerConfig;
+    use ratdesk_core::tokens::Tokens;
+
+    struct DummyFs;
+    impl Fs for DummyFs {
+        fn metadata(&self, _p: &Path) -> io::Result<Meta> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn symlink_metadata(&self, _p: &Path) -> io::Result<Meta> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn read_dir(&self, _p: &Path) -> io::Result<Vec<(String, Meta)>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn create_dir_all(&self, _p: &Path) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn remove_all(&self, _p: &Path) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn canonicalize(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn open_read(&self, _p: &Path) -> io::Result<Box<dyn ReadSeek>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn open_rw(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn create_truncate(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn read_to_string(&self, _p: &Path) -> io::Result<String> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+        fn write_string(&self, _p: &Path, _s: &str) -> io::Result<()> {
+            Err(io::Error::from(io::ErrorKind::Unsupported))
+        }
+    }
+
+    struct DummySystem;
+    impl System for DummySystem {
+        fn exec(&self, _cmd: &str, _cwd: &Path, _timeout: Duration) -> PResult<ExecOutput> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn decode_output(&self, bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        fn screenshot_png(&self) -> PResult<Vec<u8>> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn msgbox(&self, _text: &str) -> PResult<()> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn info(&self) -> serde_json::Map<String, serde_json::Value> {
+            serde_json::Map::new()
+        }
+    }
+
+    fn dummy_ctx_and_tls() -> (Arc<ServerCtx>, Arc<rustls::ServerConfig>) {
+        let generated = rcgen::generate_simple_self_signed(vec!["ratdesk".to_owned()]).unwrap();
+        let cert_der = generated.cert.der().to_vec();
+        let bundle = crate::cert::CertBundle {
+            fingerprint: auth::fingerprint(&cert_der),
+            cert_der,
+            key_der: generated.signing_key.serialize_der(),
+            key_kind: crate::cert::KeyKind::Pkcs8,
+        };
+        let tls = crate::tls::server_config(&bundle).unwrap();
+        let ctx = Arc::new(ServerCtx {
+            config: ServerConfig {
+                password: "pw".into(),
+                root: None,
+                no_exec: false,
+                read_only: false,
+                app_version: "test".into(),
+            },
+            fs: Arc::new(DummyFs),
+            platform: Arc::new(Platform {
+                name: "cli",
+                capturer: None,
+                injector: None,
+                clipboard: None,
+                system: Box::new(DummySystem),
+            }),
+            clock: Arc::new(SystemClock::default()),
+            tokens: Tokens::default(),
+            lockout: Lockout::default(),
+            desktop: DesktopRegistry::default(),
+            process_cwd: PathBuf::from("."),
+        });
+        (ctx, tls)
+    }
+
+    #[test]
+    fn register_once_surfaces_relay_rejection_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (srv_done_tx, srv_done_rx) = mpsc::channel();
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let _ = sock.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = read_line(&mut sock);
+            reject(&mut sock, "relay auth failed");
+            let _ = srv_done_tx.send(());
+        });
+
+        let (ctx, tls) = dummy_ctx_and_tls();
+        let (cli_done_tx, cli_done_rx) = mpsc::channel();
+        let client = thread::spawn(move || {
+            let res = register_once(&ctx, "127.0.0.1", port, Some("wrong"), "AB12CD", &tls);
+            let _ = cli_done_tx.send(res);
+        });
+
+        let err = cli_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("register_once 应在截止时间内返回")
+            .unwrap_err();
+        srv_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("测试中继应在截止时间内退出");
+        client.join().unwrap();
+        server.join().unwrap();
+
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(
+            err.to_string().contains("relay auth failed"),
+            "错误里应带中继返回的拒绝原因，实际: {err}"
+        );
+    }
 }

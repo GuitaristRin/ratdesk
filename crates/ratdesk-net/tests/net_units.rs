@@ -7,13 +7,14 @@ use std::fs;
 use std::io;
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
+use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use ratdesk_net::cert::load_or_create;
+use ratdesk_net::cert::{CertBundle, KeyKind, load_or_create};
 use ratdesk_net::dial::parse_relay;
-use ratdesk_net::tls::{accept_tls, server_config};
-use ratdesk_net::tofu::{Verdict, check};
+use ratdesk_net::tls::{accept_tls, connect_tls, server_config};
+use ratdesk_net::tofu::{Verdict, check, record, verify};
 
 /// 系统临时目录下的独立目录，离开作用域时删除——断言失败的路径上也会删。
 /// 里面会有测试生成的私钥文件，不能留在磁盘上。
@@ -150,5 +151,84 @@ fn tls_handshake_gives_up_when_the_peer_stays_silent() {
         started.elapsed() < Duration::from_secs(5),
         "握手等了 {:?}",
         started.elapsed()
+    );
+}
+
+#[test]
+fn tofu_verify_is_read_only_and_record_refuses_overwrite() {
+    let dir = TempDir::new("tofu-split");
+    let path = dir.path().join("known_hosts.json");
+
+    // verify 绝不写盘：即使 trust_new=true 也不能提前建出 known_hosts.json。
+    assert_eq!(
+        verify(&path, "1.2.3.4:47777", "aa", true).unwrap(),
+        Verdict::FirstSeen
+    );
+    assert!(!path.exists(), "verify 不应提前写盘");
+
+    record(&path, "1.2.3.4:47777", "aa").unwrap();
+    assert_eq!(
+        verify(&path, "1.2.3.4:47777", "aa", false).unwrap(),
+        Verdict::Match
+    );
+    // 同指纹重复 record 幂等成功；不同指纹拒绝覆盖。
+    record(&path, "1.2.3.4:47777", "aa").unwrap();
+    let err = record(&path, "1.2.3.4:47777", "bb").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+}
+
+/// 服务端发出的证书与握手签名所用的私钥不匹配时，握手必须失败且绝不能把未验真证书写进 known_hosts.json。
+#[test]
+fn failed_tls_handshake_does_not_pollute_known_hosts() {
+    let dir = TempDir::new("tofu-spoof");
+    let known_hosts = dir.path().join("known_hosts.json");
+
+    let cert_a = load_or_create(&dir.path().join("a")).unwrap();
+    let cert_b = load_or_create(&dir.path().join("b")).unwrap();
+    // 伪造服务端：发送 cert_a 的证书，却用 cert_b 的私钥签名，握手会在 CertificateVerify 阶段失败。
+    let spoofed = CertBundle {
+        cert_der: cert_a.cert_der.clone(),
+        key_der: cert_b.key_der.clone(),
+        key_kind: KeyKind::Pkcs8,
+        fingerprint: cert_a.fingerprint.clone(),
+    };
+    let spoof_tls = server_config(&spoofed).unwrap();
+    let real_tls = server_config(&cert_a).unwrap();
+
+    let run_handshake = |srv_tls: Arc<rustls::ServerConfig>| -> io::Result<String> {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (done_tx, done_rx) = mpsc::channel();
+        let srv = thread::spawn(move || {
+            if let Ok((tcp, _)) = listener.accept() {
+                let _ = accept_tls(tcp, &srv_tls, Duration::from_secs(5));
+            }
+            let _ = done_tx.send(());
+        });
+        let tcp = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        let res = connect_tls(tcp, &known_hosts, "spoof.test:47777", "spoof.test", true)
+            .map(|(_, fp)| fp);
+        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        srv.join().unwrap();
+        res
+    };
+
+    assert!(
+        run_handshake(spoof_tls).is_err(),
+        "证书与私钥不匹配时 TLS 握手必须失败"
+    );
+    assert!(
+        !known_hosts.exists(),
+        "握手签名未通过时绝不能向 known_hosts.json 落盘"
+    );
+
+    // 换回真正持有 cert_a 私钥的服务端：首次连接应成功，并在此之后把 cert_a 指纹落盘。
+    let fp = run_handshake(real_tls).unwrap();
+    assert_eq!(fp, cert_a.fingerprint);
+    assert_eq!(
+        verify(&known_hosts, "spoof.test:47777", &cert_a.fingerprint, false).unwrap(),
+        Verdict::Match
     );
 }

@@ -115,7 +115,7 @@ impl Dialer for DirectDialer {
         let label = format!("{}:{}", self.host, self.port);
         let (conn, fingerprint) =
             connect_tls(tcp, &self.known_hosts, &label, &self.host, self.trust_new)?;
-        *lock(&self.fingerprint) = Some(fingerprint);
+        pin_session_fingerprint(&self.fingerprint, fingerprint)?;
         Ok(Box::new(conn))
     }
 
@@ -162,7 +162,7 @@ impl Dialer for RelayDialer {
             &self.relay_host,
             self.trust_new,
         )?;
-        *lock(&self.fingerprint) = Some(fingerprint);
+        pin_session_fingerprint(&self.fingerprint, fingerprint)?;
         Ok(Box::new(conn))
     }
 
@@ -176,6 +176,22 @@ fn random_session() -> io::Result<String> {
     getrandom::fill(&mut raw)
         .map_err(|error| io::Error::other(format!("系统随机数不可用: {error}")))?;
     Ok(ratdesk_proto::hex::encode(&raw))
+}
+
+/// 同一会话的数据连接指纹必须与控制连接一致，不允许静默替换（spec §1.1）。
+fn pin_session_fingerprint(slot: &Mutex<Option<String>>, fingerprint: String) -> io::Result<()> {
+    let mut guard = lock(slot);
+    if let Some(existing) = guard.as_deref() {
+        if existing != fingerprint {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("数据连接证书指纹与控制连接不一致（控制 {existing}，数据 {fingerprint}）"),
+            ));
+        }
+        return Ok(());
+    }
+    *guard = Some(fingerprint);
+    Ok(())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
