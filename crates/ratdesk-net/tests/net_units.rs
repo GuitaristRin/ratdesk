@@ -210,7 +210,9 @@ fn failed_tls_handshake_does_not_pollute_known_hosts() {
         tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
         let res = connect_tls(tcp, &known_hosts, "spoof.test:47777", "spoof.test", true)
             .map(|(_, fp)| fp);
-        let _ = done_rx.recv_timeout(Duration::from_secs(5));
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("测试 TLS 服务端应在截止时间内退出");
         srv.join().unwrap();
         res
     };

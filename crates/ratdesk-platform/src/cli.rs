@@ -158,7 +158,9 @@ fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
     let mut chunk = [0u8; 8192];
     loop {
         match reader.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(n) => {
                 let room = cap.saturating_sub(kept.len());
                 if room > 0 {
@@ -183,5 +185,28 @@ mod tests {
         assert_eq!(kept, &total[..1024]);
         // 管道中剩余字节必须全部排空，避免子进程卡在写管道上。
         assert_eq!(cursor.position() as usize, total.len());
+    }
+
+    #[test]
+    fn read_capped_retries_on_interrupted() {
+        struct FlakyReader<'a> {
+            interrupts_left: usize,
+            inner: Cursor<&'a [u8]>,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.interrupts_left > 0 {
+                    self.interrupts_left -= 1;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.inner.read(buf)
+            }
+        }
+
+        let mut reader = FlakyReader {
+            interrupts_left: 2,
+            inner: Cursor::new(b"hello world"),
+        };
+        assert_eq!(read_capped(&mut reader, 64), b"hello world");
     }
 }

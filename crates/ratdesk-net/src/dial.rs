@@ -113,8 +113,10 @@ impl Dialer for DirectDialer {
         let tcp = connect_bounded(&self.host, self.port, DIAL_TIMEOUT)?;
         bound_handshake(&tcp, DIAL_TIMEOUT)?;
         let label = format!("{}:{}", self.host, self.port);
+        // 控制连接已固定会话指纹后，后续数据连接绝不再信任首次见到的新证书。
+        let trust_new = self.trust_new && self.fingerprint().is_none();
         let (conn, fingerprint) =
-            connect_tls(tcp, &self.known_hosts, &label, &self.host, self.trust_new)?;
+            connect_tls(tcp, &self.known_hosts, &label, &self.host, trust_new)?;
         pin_session_fingerprint(&self.fingerprint, fingerprint)?;
         Ok(Box::new(conn))
     }
@@ -155,13 +157,9 @@ impl Dialer for RelayDialer {
             "relay:{}@{}:{}",
             self.ident, self.relay_host, self.relay_port
         );
-        let (conn, fingerprint) = connect_tls(
-            tcp,
-            &self.known_hosts,
-            &label,
-            &self.relay_host,
-            self.trust_new,
-        )?;
+        let trust_new = self.trust_new && self.fingerprint().is_none();
+        let (conn, fingerprint) =
+            connect_tls(tcp, &self.known_hosts, &label, &self.relay_host, trust_new)?;
         pin_session_fingerprint(&self.fingerprint, fingerprint)?;
         Ok(Box::new(conn))
     }
