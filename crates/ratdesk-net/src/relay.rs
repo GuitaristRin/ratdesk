@@ -21,12 +21,15 @@ struct Session {
     deadline: Instant,
 }
 
+/// 在线目标机注册表：每个目标机句柄带独立互斥锁，避免多流并发写 `dial` 通知交错或无锁竞争。
+type TargetMap = Arc<Mutex<HashMap<String, Arc<Mutex<TcpStream>>>>>;
+
 /// 运行中继服务器。`password` 为 `None` 时任何人都能用——调用方必须显式确认（`--insecure-relay`）。
 /// client 暂存 15 s 等 target 来 dial；桥接后双向泵字节，任一侧断开就两侧都关。
 pub fn relay_server(bind: SocketAddr, password: Option<String>) -> io::Result<()> {
     let listener = TcpListener::bind(bind)
         .map_err(|e| io::Error::new(e.kind(), format!("中继端口 {} 无法监听（{e}）", bind)))?;
-    let targets: Arc<Mutex<HashMap<String, TcpStream>>> = Arc::new(Mutex::new(HashMap::new()));
+    let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
     let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
 
     {
@@ -56,11 +59,13 @@ pub fn relay_server(bind: SocketAddr, password: Option<String>) -> io::Result<()
 
 fn handle_relay(
     mut sock: TcpStream,
-    targets: Arc<Mutex<HashMap<String, TcpStream>>>,
+    targets: TargetMap,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
     password: Option<String>,
 ) -> io::Result<()> {
+    let _ = tune(&sock);
     sock.set_read_timeout(Some(Duration::from_secs(90)))?;
+    sock.set_write_timeout(Some(Duration::from_secs(90)))?;
     let line = read_line(&mut sock).map_err(io::Error::other)?;
     let hello: Hello =
         serde_json::from_str(&line).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -101,16 +106,13 @@ fn handle_relay(
     }
 }
 
-fn target_register(
-    mut sock: TcpStream,
-    hello: Hello,
-    targets: Arc<Mutex<HashMap<String, TcpStream>>>,
-) -> io::Result<()> {
+fn target_register(mut sock: TcpStream, hello: Hello, targets: TargetMap) -> io::Result<()> {
     if hello.id.is_empty() {
         reject(&mut sock, "missing id");
         return Ok(());
     }
     let ident = hello.id.clone();
+    let writer = Arc::new(Mutex::new(sock.try_clone()?));
     {
         let mut targets = lock(&targets);
         if targets.contains_key(&ident) {
@@ -118,18 +120,24 @@ fn target_register(
             reject(&mut sock, "id already online");
             return Ok(());
         }
-        targets.insert(ident.clone(), sock.try_clone()?);
+        targets.insert(ident.clone(), Arc::clone(&writer));
     }
     sock.set_read_timeout(None)?;
+    sock.set_write_timeout(None)?;
     let mut buf = [0u8; 1024];
     loop {
         match sock.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(_) => {}
         }
     }
     let mut targets = lock(&targets);
-    if targets.get(&ident).is_some() {
+    if targets
+        .get(&ident)
+        .is_some_and(|current| Arc::ptr_eq(current, &writer))
+    {
         targets.remove(&ident);
     }
     Ok(())
@@ -138,13 +146,10 @@ fn target_register(
 fn client_register(
     mut sock: TcpStream,
     hello: Hello,
-    targets: Arc<Mutex<HashMap<String, TcpStream>>>,
+    targets: TargetMap,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 ) -> io::Result<()> {
-    let Some(mut target) = lock(&targets)
-        .get(&hello.id)
-        .and_then(|s| s.try_clone().ok())
-    else {
+    let Some(target) = lock(&targets).get(&hello.id).cloned() else {
         reject(&mut sock, "target offline");
         return Ok(());
     };
@@ -154,6 +159,7 @@ fn client_register(
     };
     write_line(&mut sock, &reply).map_err(io::Error::other)?;
     sock.set_read_timeout(None)?;
+    sock.set_write_timeout(None)?;
     lock(&sessions).insert(
         hello.session.clone(),
         Session {
@@ -166,7 +172,14 @@ fn client_register(
         session: Some(hello.session.clone()),
         ..Reply::default()
     };
-    if write_line(&mut target, &dial).is_err() {
+    let notify = {
+        let mut target = lock(&target);
+        let _ = target.set_write_timeout(Some(DIAL_TIMEOUT));
+        let res = write_line(&mut *target, &dial);
+        let _ = target.set_write_timeout(None);
+        res
+    };
+    if notify.is_err() {
         lock(&sessions).remove(&hello.session);
     }
     Ok(())
@@ -187,7 +200,9 @@ fn dial_bridge(
 
 fn bridge(a: TcpStream, b: TcpStream) {
     let _ = a.set_read_timeout(None);
+    let _ = a.set_write_timeout(None);
     let _ = b.set_read_timeout(None);
+    let _ = b.set_write_timeout(None);
     let Ok(b_for_a) = b.try_clone() else {
         return;
     };
@@ -204,7 +219,9 @@ fn pump(mut from: TcpStream, mut to: TcpStream) {
     let mut buf = [0u8; 64 * 1024];
     loop {
         match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
             Ok(n) => {
                 if to.write_all(&buf[..n]).is_err() {
                     break;
@@ -501,5 +518,70 @@ mod tests {
             err.to_string().contains("relay auth failed"),
             "错误里应带中继返回的拒绝原因，实际: {err}"
         );
+    }
+
+    #[test]
+    fn concurrent_client_registers_serialize_dial_lines() {
+        let target_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_listener.local_addr().unwrap();
+        let mut target_rx = TcpStream::connect(target_addr).unwrap();
+        let (target_tx, _) = target_listener.accept().unwrap();
+        target_rx
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+
+        let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+        lock(&targets).insert("AB12CD".to_owned(), Arc::new(Mutex::new(target_tx)));
+        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        const N: usize = 8;
+        let mut handles = Vec::with_capacity(N);
+        let mut client_peers = Vec::with_capacity(N);
+        for idx in 0..N {
+            let lsn = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = lsn.local_addr().unwrap();
+            let peer = TcpStream::connect(addr).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let (sock, _) = lsn.accept().unwrap();
+            client_peers.push(peer);
+
+            let targets = Arc::clone(&targets);
+            let sessions = Arc::clone(&sessions);
+            let hello = Hello {
+                role: Role::Client,
+                id: "AB12CD".to_owned(),
+                session: format!("sess-{idx:02}"),
+                auth: String::new(),
+            };
+            let (done_tx, done_rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                let res = client_register(sock, hello, targets, sessions);
+                let _ = done_tx.send(res);
+            });
+            handles.push((done_rx, handle));
+        }
+
+        let mut received = std::collections::BTreeSet::new();
+        for _ in 0..N {
+            let line = read_line(&mut target_rx).expect("目标机应收到完整的 dial 行");
+            let reply: Reply = serde_json::from_str(&line).expect("并发写出的 JSON 行不应交错损坏");
+            assert_eq!(reply.op.as_deref(), Some("dial"));
+            received.insert(reply.session.expect("应携带 session"));
+        }
+        for (done_rx, handle) in handles {
+            done_rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("client_register 应在截止时间内返回")
+                .unwrap();
+            handle.join().unwrap();
+        }
+        for mut peer in client_peers {
+            let line = read_line(&mut peer).expect("客户端应收到 ok:true 回应");
+            let reply: Reply = serde_json::from_str(&line).unwrap();
+            assert_eq!(reply.ok, Some(true));
+        }
+        let expected: std::collections::BTreeSet<String> =
+            (0..N).map(|idx| format!("sess-{idx:02}")).collect();
+        assert_eq!(received, expected);
     }
 }

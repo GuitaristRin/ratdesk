@@ -2,6 +2,8 @@
 //! **已有就原样读取，绝不重新生成**——重新生成会改变指纹和目标机 ID（spec §1.1）。
 
 use std::fs;
+#[cfg(unix)]
+use std::io::Write;
 use std::io::{self, BufReader};
 use std::path::Path;
 
@@ -62,12 +64,7 @@ pub fn load_or_create(data_dir: &Path) -> io::Result<CertBundle> {
         let generated = rcgen::generate_simple_self_signed(vec!["ratdesk".to_owned()])
             .map_err(|e| io::Error::other(format!("生成证书失败: {e}")))?;
         fs::write(&cert_path, generated.cert.pem())?;
-        fs::write(&key_path, generated.signing_key.serialize_pem())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600));
-        }
+        write_private_key(&key_path, &generated.signing_key.serialize_pem())?;
         let cert_der = generated.cert.der().to_vec();
         let key_der = generated.signing_key.serialize_der();
         let fingerprint = auth::fingerprint(&cert_der);
@@ -106,4 +103,24 @@ pub fn load_or_create(data_dir: &Path) -> io::Result<CertBundle> {
         key_kind,
         fingerprint,
     })
+}
+
+/// 写出新生成的私钥 PEM：类 Unix 上在创建文件时即原子设定 `0600`，避免默认 umask 可读窗口并显式上报权限错误。
+fn write_private_key(path: &Path, pem: &str) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        file.write_all(pem.as_bytes())?;
+        file.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        fs::write(path, pem)
+    }
 }

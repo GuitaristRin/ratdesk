@@ -13,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use ratdesk_net::cert::{CertBundle, KeyKind, load_or_create};
 use ratdesk_net::dial::parse_relay;
-use ratdesk_net::tls::{accept_tls, connect_tls, server_config};
+use ratdesk_net::tls::{TlsConn, accept_tls, connect_tls, server_config};
 use ratdesk_net::tofu::{Verdict, check, record, verify};
 
 /// 系统临时目录下的独立目录，离开作用域时删除——断言失败的路径上也会删。
@@ -233,4 +233,42 @@ fn failed_tls_handshake_does_not_pollute_known_hosts() {
         verify(&known_hosts, "spoof.test:47777", &cert_a.fingerprint, false).unwrap(),
         Verdict::Match
     );
+}
+
+#[test]
+fn accept_tls_enables_tcp_nodelay() {
+    let dir = TempDir::new("nodelay");
+    let cert = load_or_create(dir.path()).unwrap();
+    let cfg = server_config(&cert).unwrap();
+    let known_hosts = dir.path().join("known_hosts.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = mpsc::channel();
+    let srv = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        let conn = accept_tls(tcp, &cfg, Duration::from_secs(5)).unwrap();
+        let nodelay = match conn {
+            TlsConn::Server(stream) => stream.sock.nodelay().unwrap(),
+            TlsConn::Client(_) => unreachable!(),
+        };
+        let _ = done_tx.send(nodelay);
+    });
+
+    let tcp = TcpStream::connect(addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let (client_conn, _) =
+        connect_tls(tcp, &known_hosts, "nodelay.test:47777", "localhost", true).unwrap();
+    let client_nodelay = match client_conn {
+        TlsConn::Client(stream) => stream.sock.nodelay().unwrap(),
+        TlsConn::Server(_) => unreachable!(),
+    };
+    let server_nodelay = done_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("服务端 TLS 握手应在截止时间内结束");
+    srv.join().unwrap();
+
+    assert!(server_nodelay, "accept_tls 必须开启 TCP_NODELAY");
+    assert!(client_nodelay, "connect_tls 必须开启 TCP_NODELAY");
 }

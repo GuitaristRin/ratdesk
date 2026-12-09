@@ -71,6 +71,8 @@ pub fn accept_tls(
     config: &Arc<rustls::ServerConfig>,
     timeout: Duration,
 ) -> io::Result<TlsConn> {
+    // 直连服务端与中继回拨统一开启 TCP_NODELAY（spec §1；py:1345），避免小包往返触发 Nagle 延迟。
+    tune(&tcp)?;
     tcp.set_read_timeout(Some(timeout))?;
     tcp.set_write_timeout(Some(timeout))?;
     let connection = rustls::ServerConnection::new(Arc::clone(config))
