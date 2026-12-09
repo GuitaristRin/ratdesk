@@ -17,7 +17,7 @@ use ratdesk_platform::cli::CliSystem;
 
 /// `exec` 自带超时和杀进程；这里再给一个短上限，命令卡住时测试快速失败，而不是等默认的 1 小时。
 const EXEC_TIMEOUT: Duration = Duration::from_secs(60);
-/// 等 `exec` 返回的上限。它只结束直接子进程，子孙进程还拿着输出管道时要等它们退出。
+/// 等 `exec` 返回的上限：包含子进程树终止与管道收尾的充裕余量，防止实现退化把测试挂死。
 const WAIT_LIMIT: Duration = Duration::from_secs(30);
 
 fn exec(cmd: &str, cwd: &Path) -> ExecOutput {
@@ -141,18 +141,24 @@ fn exec_runs_in_the_session_directory() {
     }
 }
 
-/// 超时：退出码 -1，超时前已经产出的 stdout 照常带回（同参考实现），stderr 前面接超时说明。
+/// 超时：退出码 -1，超时前已经产出的 stdout 照常带回（同参考实现），stderr 前面接超时说明；
+/// 同时必须终止 shell 派生的长驻孙进程，不能干等到孙进程自然退出。
 #[test]
 fn timeout_keeps_the_output_produced_before_it() {
     let dir = TempDir::new();
     let timeout = Duration::from_millis(1500);
-    // 先输出一行，再拖过超时。拖时间的命令自己会退出，被结束的 shell 留下的输出管道到那时才关闭。
+    // 先输出一行，再启动明显长于超时的外部孙进程（30s）：超时后进程树必须被立即终止并释放管道。
     #[cfg(windows)]
-    let cmd = "echo before-timeout & ping -n 5 127.0.0.1 > NUL 2>&1";
+    let cmd = "echo before-timeout & ping -n 30 127.0.0.1 > NUL 2>&1";
     #[cfg(not(windows))]
-    let cmd = "echo before-timeout; sleep 4";
+    let cmd = "echo before-timeout; sleep 30";
     let output = exec_bounded(cmd, dir.path(), timeout);
     assert_eq!(output.code, -1, "{output:?}");
+    assert!(
+        output.elapsed < Duration::from_secs(10),
+        "超时后应立即终止孙进程树并关闭管道，不应干等 30s，实际耗时 {:?}",
+        output.elapsed
+    );
     assert_eq!(
         CliSystem
             .decode_output(&output.stdout)

@@ -6,7 +6,7 @@
 
 被控端有 `--read-only`（只读）和 `--no-exec`（纯文件模式）两个启动开关。PR 初版的只读只拦文件写入，`exec` 照常可用——能执行命令就什么都能改，等于没有只读；`info` 返回的能力清单（`caps`，控制端据此把不能用的按钮置灰）里 `exec`、`msg` 恒为 true，也不反映这两个开关。
 
-现在定下来：只读模式同时拒绝 `exec`、`clip_set`、`msg`；`caps` 增加 `read_only`、`no_exec`、`clip_write`，并按开关如实取值。以后新增任何能改动被控端的操作，必须同时登记门控、更新 `caps`，否则只读模式会被新操作绕过。这几项与已合并的参考实现 v1.18.1 不同，对齐的是主仓库待合并的审计修复，登记在 `spec/protocol.md` 的 §0.2。
+现在定下来：只读模式同时拒绝 `put_end`、`exec`、`clip_set`、`msg`；`caps` 增加 `read_only`、`no_exec`、`clip_write`，并按开关如实取值。以后新增任何能改动被控端的操作，必须同时登记门控、更新 `caps`，否则只读模式会被新操作绕过。这几项与已合并的参考实现 v1.18.1 不同，对齐的是主仓库待合并的审计修复，登记在 `spec/protocol.md` 的 §0.2。
 
 ## 问题
 
@@ -18,7 +18,7 @@
 
 1. **门控清单是唯一真源。** `crates/ratdesk-core/src/ops.rs` 里：
    - `NOEXEC_OPS`：`exec screen msg clip_get clip_set desktop desktop_begin`（不变）。
-   - `READONLY_OPS`：`put_file put_batch mkdir mkdirs del exec clip_set msg`。
+   - `READONLY_OPS`：`put_file put_end put_batch mkdir mkdirs del exec clip_set msg`。
 
    判据：这个操作会不会改变被控端的文件、剪贴板、屏幕内容或进程？会，就加进 `READONLY_OPS`。没加的后果是只读模式对这个操作不设防。
 

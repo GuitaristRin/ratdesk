@@ -37,7 +37,7 @@
 
 | 项 | 参考实现（v1.18.1） | Rust 被控端 | 理由 |
 |---|---|---|---|
-| `--read-only` 门控 | 只拦 `put_file put_batch mkdir mkdirs del`，文案「写入操作已禁用」 | 另拦 `exec`、`clip_set`、`msg`，文案「该写入/控制操作已禁用」 | 只读是「可看不可控」，留着 `exec` 等于没有只读。与 §0.3 的审计修复一致 |
+| `--read-only` 门控 | 只拦 `put_file put_batch mkdir mkdirs del`，文案「写入操作已禁用」 | 另拦 `put_end`、`exec`、`clip_set`、`msg`，文案「该写入/控制操作已禁用」 | 只读是「可看不可控」，留着 `exec` 或能删 `.lpart` 的 `put_end` 等于破口。与 §0.3 的审计修复方向一致 |
 | `info.caps` | `exec`、`msg` 等恒为 true，不反映启动开关 | 新增 `read_only`、`no_exec`、`clip_write`；RO 时 `exec`、`clip_write`、`msg` 为 false，NX 时 `desktop`、`screen`、`clip`、`exec` 等为 false | 控制端按 `caps` 置灰入口，不能夸大能力。与 §0.3 的审计修复一致 |
 | `nstreams` 缺省或为 0 | 全新上传按 `auto_streams(size)`（py:789）；续传而 sidecar 没记分段数时按 1 段（py:777–778）；`get_file` 按 1 段（py:863） | 这三处都按 `auto_streams(size)`；续传时 sidecar 记了分段数仍以它为准 | `get_file` 的大文件只有一路连接。与 §0.3 的审计修复一致 |
 | `put_end` | 直接比对文件大小 | 先等在途的 `put` 数据连接写完（总上限 30 s，5 s 无进展也结束），再比对 | 控制端 `sendall` 一返回就能发 `put_end`，这时数据可能还没落盘，会被误判成失败。与 §0.3 的审计修复一致 |
@@ -190,7 +190,7 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 | `mkdirs` | `path, dirs[]`（相对路径） | — | RO |
 | `del` | `path` | — | RO |
 | `put_file` | `path, size, nstreams?` | `token, ranges[[off,len]], done[[off,len]], resume, cwd` | RO |
-| `put_end` | `path, size, token?` | `size`（实际大小，不存在时为 -1）, `expect` | |
+| `put_end` | `path, size, token?` | `size`（实际大小，不存在时为 -1）, `expect` | RO |
 | `put_batch` | `path`（目标目录） | `token` | RO |
 | `put_batch_end` | `token` | `files, bytes, done[rel]` | |
 | `get_begin` | `path, only?[rel]` | 文件：`kind:"file", base, size`；目录：`kind:"batch", base, token, dirs[], batch[{rel,size}], big[{rel,size}], total` | |
@@ -207,8 +207,7 @@ S → C  {"ok":true, "proof":hex(HMAC(key, "ratdesk-s" ‖ salt ‖ nc)),
 门控：`NX` = 被控端 `--no-exec` 时拒绝；`RO` = `--read-only` 时拒绝（py:1184–1193）。
 拒绝时回 `{"ok":false,"error":<文案>}`：NX 是「被控端为纯文件模式(--no-exec)，该操作已禁用」，
 RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用」。
-**`exec`、`msg`、`clip_set` 上的 RO 是 Rust 端的扩展**（见 §0.2）：参考实现 v1.18.1 在只读模式下只拦文件写入。
-`put_end` 和 `put_batch_end` 不受 RO 拦截，但它们只做收尾。
+**`put_end`、`exec`、`msg`、`clip_set` 上的 RO 是 Rust 端的扩展**（见 §0.2）：参考实现 v1.18.1 在只读模式下只拦文件写入；`put_end` 会清理 `<path>.lpart`，在只读模式下同样拒绝，仅 `put_batch_end` 不改磁盘。
 
 字段说明：
 - `entries` 项：`n` 名字，`d` 是否目录，`s` 字节数（目录为 0），`m` 修改时间（Unix 秒，整数）。
@@ -225,7 +224,7 @@ RO 是「被控端为只读模式(--read-only)，该写入/控制操作已禁用
 - `get_begin` 目录模式：< 8 MiB 的文件进 `batch`（打包走一条批量流），其余进 `big`（逐个 `get_file`）。
   跳过以 `.` 开头的子目录。读不了的子目录照样列进 `dirs`，只是不进去；取不到大小的文件跳过，
   整个列举不因它们失败。目录链接（junction、符号链接）只登记进 `dirs`、不进去（见 §0.2），
-  悬空链接跳过。`batch` 超过 20000 条直接报错；这个上限在按 `only` 过滤**之前**查（py:830），
+  悬空链接跳过；启用 `--root` 时，指向 root 之外的链接一并跳过，不泄露元信息也不中断 `BatchGet`。`batch` 超过 20000 条直接报错；这个上限在按 `only` 过滤**之前**查（py:830），
   所以带 `only` 也绕不过去。传 `only` 时只保留 `batch` 里的这些 rel，`big` 置空。
 - `exec`：命令串**原样**交给系统 shell（Windows `cmd /C`，类 Unix `sh -c`），工作目录是会话 `cwd`。
   不能按 C 运行库的规则给参数加转义，否则带引号的命令（`dir "C:\Program Files"`）会被改坏。

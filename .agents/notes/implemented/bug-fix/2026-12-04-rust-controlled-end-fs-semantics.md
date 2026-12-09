@@ -28,15 +28,16 @@ Rust 被控端的文件操作要对齐参考实现 `pc/ratdesk.py`。PR 初版�
 
 3. **目录遍历不进目录链接，也不整体失败。** `ops::walk`（`get_begin` 的目录模式）的规则：
    - 永不返回错误。读不了的子目录跳过，但它自己照样列进 `dirs`（参考实现的 `os.walk` 也是先列再下）。
-   - `is_link` 的项按目标分类：目标是目录，只登记进 `dirs`、不递归；目标是文件，按目标的大小列入；目标取不到（悬空链接），跳过。
+   - `is_link` 的项在启用 `--root` 时先经 `session::check_root` 校验落点：指向 root 之外的链接直接跳过，既不泄露元信息也不让后续 `BatchGet` 中断；落点在 root 内（或未设 `--root`）时按目标分类：目标是目录，只登记进 `dirs`、不递归；目标是文件，按目标的大小列入；目标取不到（悬空链接），跳过。
 
    以后给遍历加功能，不要对带 `is_link` 的项调用 `walk`。
 
 4. **`del` 只删链接本身。** 存在性用 `metadata` 判断，所以悬空链接回「不存在」；真正删除时 `remove_all` 遇到链接只删链接。**这是有意偏离参考实现**：参考实现先把路径解析到目标再删，删掉的是目标；目标是目录时连内容一起递归删——删一个 junction 会把目标目录删光。
    设了 `--root` 时也一样：`op_del` 先做一次完整解析过越界检查，再用 `resolve_without_following_last` 取「父目录解析到真实位置 + 最后一段原样保留」的路径去删。只做前者的话，完整解析会把目录链接换成目标目录，删掉的就是目标的内容——这是 PR 第二轮的 P1-1。给 `del` 加新逻辑时，**越界检查走完整解析，删除走不跟随最后一段的解析**，两步都不能省。
 
-5. **`--root` 守卫把链接跟到底，root 本身可以还不存在，且兼容 Windows 盘符根目录与大小写。** `session.rs` 的解析顺序是：先做词法规范化（消解 `.` 和 `..`，去掉 Windows 的 `\\?\` 前缀），再逐级解析链接。`canonicalize` 失败时解析父目录，最后一段如果是链接就用 `read_link` 取目标继续解析（目标不存在时先对 `target` 做 `dots_resolved`，防止 `nonexistent/../../outside` 里的 `..` 因 `file_name()` 为 `None` 被丢弃）；超过 32 层报「符号链接层数过多」，不放行。`Session::new` 也先对 `--root` 做词法规范化。
+5. **`--root` 守卫把链接与 `.lpart` sidecar 全部纳入，root 本身可以还不存在，且兼容 Windows 盘符根目录与大小写。** `session.rs` 的解析顺序是：先做词法规范化（消解 `.` 和 `..`，去掉 Windows 的 `\\?\` 前缀），再逐级解析链接。`canonicalize` 失败时解析父目录，最后一段如果是链接就用 `read_link` 取目标继续解析（目标不存在时先对 `target` 做 `dots_resolved`，防止 `nonexistent/../../outside` 里的 `..` 因 `file_name()` 为 `None` 被丢弃）；超过 32 层报「符号链接层数过多」，不放行。`Session::new` 也先对 `--root` 做词法规范化。
    词法规范化按**路径组件**做（`dots_resolved`），不要依赖 `std::path::absolute`：它只在 Windows 上消解 `..`，POSIX 上原样保留，`cd ..` 之后 `cwd` 会越拼越长（PR 第二轮的 P2）。root 和候选项都用 `canonicalize_lenient` 解析：root 指向一个还没建的目录时照样是 root，一边带 `\\?\` 前缀、一边不带会让所有路径都被误判越界（Windows 上全新部署即触发）。Windows 上 `is_within` 先统一转小写再比较相等（避免未建 root 大小写不同时被误拒），且盘符根目录（如 `\\?\C:\`）已带尾随分隔符，不得再拼额外 `\` 变成 `\\?\c:\\`。
+   断点续传的 `<path>.lpart` sidecar 同样必须通过 `session::check_root`（拦截 `path == --root` 逃逸为 `<root>.lpart` 及指向 root 外的 `.lpart` 符号链接），且读写与清理前校验 `symlink_metadata` 拒绝目录或符号链接，绝不把 `remove_all` 用在同名 `.lpart` 普通目录上。
 
 6. **以上偏离写进 spec。** 目录链接不进去、`ls` 里目录符号链接在 Windows 上显示为目录、`del` 只删链接，这三项登记在 `spec/protocol.md` 的 §0.2。再增加偏离时先改 spec。
 
@@ -74,7 +75,7 @@ Rust 被控端的文件操作要对齐参考实现 `pc/ratdesk.py`。PR 初版�
 
 ## 验证
 
-- `cargo test -p ratdesk-core --test server_wp2`：`root_escape_rejects_parent_and_symlink`、`dangling_link_cannot_redirect_writes_outside_root`、`dangling_relative_link_with_parent_segments_cannot_escape_root`、`directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links`、`del_removes_the_link_itself_and_treats_dangling_as_missing`、`del_under_root_removes_the_link_itself`、`root_may_not_exist_yet`、`cd_without_root_is_normalized`。
+- `cargo test -p ratdesk-core --test server_wp2`：`root_escape_rejects_parent_and_symlink`、`dangling_link_cannot_redirect_writes_outside_root`、`dangling_relative_link_with_parent_segments_cannot_escape_root`、`sidecar_cannot_escape_root_or_delete_directory`、`get_begin_skips_out_of_root_file_links_so_batch_get_succeeds`、`directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links`、`del_removes_the_link_itself_and_treats_dangling_as_missing`、`del_under_root_removes_the_link_itself`、`root_may_not_exist_yet`、`cd_without_root_is_normalized`。
 - `cargo test -p ratdesk-core --lib`：`dots_are_resolved_on_every_platform`、`windows_is_within_handles_drive_roots_and_case`。
 - `cargo test -p ratdesk-platform --test realfs`：在真实临时目录里建 junction，验证跟随与不跟随、目录清单、删除、悬空链接、`root_that_does_not_exist_yet_is_still_a_root` 和 `drive_root_allows_children_and_nonexistent_root_is_case_insensitive`。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`

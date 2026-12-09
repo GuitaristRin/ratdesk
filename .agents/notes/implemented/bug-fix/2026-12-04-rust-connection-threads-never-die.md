@@ -17,8 +17,9 @@
 1. **令牌签发返回错误。** `Tokens::issue` 签名是 `io::Result<String>`；`getrandom` 失败时回 `系统随机数不可用: <原因>`，由操作层转成 `{"ok":false,...}`。`ops.rs` 里所有 `ctx.tokens.issue(...)` 调用点都用 `?`。不要恢复 `expect`：这是外部环境问题，不是程序错误。
 2. **目录遍历用显式栈。** `ops::walk` 用一个 `Vec<WalkFrame>`（目录 + 未处理的条目迭代器）逐层推进：父目录先压回栈，子目录压在它上面，保证深度优先、访问顺序和递归版一致。以后加遍历功能也用这个栈，不要改回递归、也不要对目录链接递归（见 fs 语义笔记）。
 3. **握手有期限。** `ratdesk-net` 的 `accept_tls(tcp, config, timeout)` 在握手前设读写超时；监听路径用 `HANDSHAKE_TIMEOUT = 30 s`（同参考实现 py:1346）。握手完成后连接交给 `server::handle_connection`，它会按阶段重设超时（首条消息 30 s、认证后 1800 s、数据连接 600 s），所以握手的 30 s 不会残留到会话里。
-4. **拨号每一段都有期限，且中继注册显式透出拒绝原因。** `connect_bounded` 逐个地址用 `connect_timeout(DIAL_TIMEOUT = 15 s)`（同参考实现 `create_connection(timeout=15)`）；`register_once` 在写注册 hello 前同样显式设置 `DIAL_TIMEOUT` 读写超时（`connect_bounded` 不会为返回的 `TcpStream` 自动设读写超时），写完 hello 后再清掉期限（`None`），否则空闲的注册连接会被 15 s 掐断；收到中继返回的 `{"ok":false,"error":...}` 时直接把拒绝原因（如 `relay auth failed` / `id already online`）作为错误返回，不再吞成「连接被对端关闭」。回拨 `dial_back` 的握手读写同样为 15 s。
-5. **这些期限互不替代。** 握手期限只保护「握手完成」，会话期的期限由 `conn.set_timeout` 按阶段设置；给某一层加期限时，确认下一层会在合适的时候重设。
+4. **拨号与中继转发每一段都有期限，且串行化每目标写通知。** `connect_bounded` 逐个地址用 `connect_timeout(DIAL_TIMEOUT = 15 s)`（同参考实现 `create_connection(timeout=15)`）；`register_once` 在写注册 hello 前同样显式设置 `DIAL_TIMEOUT` 读写超时（`connect_bounded` 不会为返回的 `TcpStream` 自动设读写超时），写完 hello 后再清掉期限（`None`），否则空闲的注册连接会被 15 s 掐断；收到中继返回的 `{"ok":false,"error":...}` 时直接把拒绝原因（如 `relay auth failed` / `id already online`）作为错误返回，不再吞成「连接被对端关闭」。回拨 `dial_back` 的握手读写同样为 15 s；中继服务端 `relay_server` 握手期同时设 90 s 读写超时，并为每个在线目标机维护独立写锁（`Arc<Mutex<TcpStream>>`）配合 `DIAL_TIMEOUT` 写超时发送 `dial` 通知，避免多流并发写交错或因半开目标阻塞，且读循环遇 `EINTR` 重试。
+5. **分段计算防溢出并封顶并发流数，`exec` 终止整棵子进程树并有界回收管道。** `ratdesk_proto::ranges::split_ranges` 使用 `saturating_add` 防止 `size` 接近 `u64::MAX` 触发 Debug panic 或 Release 死循环 OOM；`op_put_file` 与 `op_get_file` 将并发流数封顶为 `MAX_STREAMS = 64`。`CliSystem::exec` 通过 Windows Job Object（`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` + `TerminateJobObject`）或 Unix 独立进程组（`process_group(0)` + `kill(-pgid, SIGKILL)`）在超时时终止整棵子进程树，并对 `stdout`/`stderr` 读取通道施加有界 `recv_timeout`，杜绝孙进程持有管道把控制连接线程永久挂死。
+6. **这些期限互不替代。** 握手期限只保护「握手完成」，会话期的期限由 `conn.set_timeout` 按阶段设置；给某一层加期限时，确认下一层会在合适的时候重设。
 
 ### 正确做法
 
@@ -51,18 +52,23 @@
 ## 验证
 
 - `cargo test -p ratdesk-core --lib`：`walk_does_not_recurse_into_the_thread_stack`（3000 层、128 KiB 线程栈；同形状的递归实现约 160 层就溢出，见问题一节）。
-- `cargo test -p ratdesk-core --test server_wp2`、`--test contracts`：全部通过（`issue` 的调用点已改）。
-- `cargo test -p ratdesk-net --lib`：`relay::tests::register_once_surfaces_relay_rejection_reason`。
-- `cargo test -p ratdesk-net --test net_units`：`tls_handshake_gives_up_when_the_peer_stays_silent`（对端连上不说话，300 ms 的期限必须生效，且总耗时 < 5 s）。
+- `cargo test -p ratdesk-proto --lib`：`ranges::tests::split_ranges_handles_u64_max_without_overflow`。
+- `cargo test -p ratdesk-core --test server_wp2`、`--test contracts`：含 `put_file_caps_huge_nstreams_and_handles_max_size`（全部通过）。
+- `cargo test -p ratdesk-net --lib`：`relay::tests::register_once_surfaces_relay_rejection_reason`、`relay::tests::concurrent_client_registers_serialize_dial_lines`。
+- `cargo test -p ratdesk-net --test net_units`：`tls_handshake_gives_up_when_the_peer_stays_silent`、`accept_tls_enables_tcp_nodelay`。
+- `cargo test -p ratdesk-platform --test cli_exec`：`timeout_keeps_the_output_produced_before_it`（30 s 孙进程在 1.5 s 超时后立即终止并释放管道）。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`
 
 ## 适用范围
 
+- `crates/ratdesk-proto/src/ranges.rs`
 - `crates/ratdesk-core/src/tokens.rs`
 - `crates/ratdesk-core/src/ops.rs`
 - `crates/ratdesk-net/src/tls.rs`
 - `crates/ratdesk-net/src/dial.rs`
 - `crates/ratdesk-net/src/listen.rs`
 - `crates/ratdesk-net/src/relay.rs`
+- `crates/ratdesk-platform/src/cli.rs`
 - `crates/ratdesk-core/tests/server_wp2.rs`
 - `crates/ratdesk-net/tests/net_units.rs`
+- `crates/ratdesk-platform/tests/cli_exec.rs`
