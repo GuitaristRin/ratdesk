@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use crate::fs::Fs;
 use crate::resume::Sidecar;
 use crate::server::{Conn, ServerCtx};
-use crate::session::{join_server_rel, safe_join};
+use crate::session::{check_root, join_server_rel, safe_join};
 use crate::tokens::TokenRec;
 
 /// 文件读写的分块大小（py:64 `CHUNK`）。
@@ -46,6 +46,7 @@ fn handle_inner(
         TokenRec::Put {
             path,
             sidecar,
+            root,
             size,
             nstreams,
             settle,
@@ -59,6 +60,18 @@ fn handle_inner(
             let complete = result.is_ok() && length > 0;
             settle.leave(complete.then_some((offset, length)), |done| {
                 if !complete {
+                    return;
+                }
+                if let Some(root) = root.as_deref()
+                    && let Err(error) = check_root(ctx.fs.as_ref(), root, sidecar.clone())
+                {
+                    eprintln!("拒绝写入越界断点文件 {}: {error}", sidecar.display());
+                    return;
+                }
+                if let Ok(meta) = ctx.fs.symlink_metadata(sidecar)
+                    && (meta.is_link || meta.is_dir)
+                {
+                    eprintln!("拒绝覆盖非常规断点文件 {}", sidecar.display());
                     return;
                 }
                 let meta = Sidecar {

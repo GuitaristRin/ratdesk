@@ -25,6 +25,7 @@ pub enum TokenRec {
     Put {
         path: PathBuf,
         sidecar: PathBuf,
+        root: Option<PathBuf>,
         size: u64,
         nstreams: u32,
         /// 本次上传的分段；`put_end` 据此判断哪些段必须落地。

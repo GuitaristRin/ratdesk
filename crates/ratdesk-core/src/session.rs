@@ -155,7 +155,7 @@ pub fn join_server_rel(
     }
 }
 
-fn check_root(fs: &dyn Fs, root: &Path, candidate: PathBuf) -> io::Result<PathBuf> {
+pub(crate) fn check_root(fs: &dyn Fs, root: &Path, candidate: PathBuf) -> io::Result<PathBuf> {
     // root 本身可能还不存在（全新部署时 `--root` 指向还没建的目录）：和候选项用同一种方式解析，
     // 否则一边带 Windows 的 `\\?\` 前缀、一边不带，前缀比较永远对不上，所有路径都会被误判越界。
     let canonical_root = canonicalize_lenient(fs, root)?;

@@ -1181,13 +1181,18 @@ fn read_only_blocks_writes_and_control() {
     let root = base().join("root");
     fs.dir(&root);
     fs.file(root.join("a.txt"), b"hello".to_vec());
+    fs.file(
+        root.join("a.txt.lpart"),
+        br#"{"size":5,"nstreams":1,"done":[]}"#.to_vec(),
+    );
     let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, true);
     let mut c = Connector::new(ctx);
     c.auth("pw");
 
-    // 只读是「可看不可控」：除了写文件，exec / clip_set / msg 这些能改动被控端的操作也要挡住。
+    // 只读是「可看不可控」：除了写文件，put_end / exec / clip_set / msg 这些能改动被控端的操作也要挡住。
     for op in [
         "put_file",
+        "put_end",
         "put_batch",
         "mkdir",
         "mkdirs",
@@ -1196,7 +1201,10 @@ fn read_only_blocks_writes_and_control() {
         "clip_set",
         "msg",
     ] {
-        let response = c.call(op, json!({"cmd": "echo hi", "text": "x", "path": "a.txt"}));
+        let response = c.call(
+            op,
+            json!({"cmd": "echo hi", "text": "x", "path": "a.txt", "size": 5}),
+        );
         assert_eq!(response["ok"], false, "{op}");
         let error = response["error"].as_str().unwrap();
         assert!(
@@ -1207,6 +1215,10 @@ fn read_only_blocks_writes_and_control() {
     assert_eq!(c.call("ls", json!({}))["ok"], true);
     assert_eq!(c.call("stat", json!({"path": "a.txt"}))["size"], 5);
     assert_eq!(file_content(&fs, &root.join("a.txt")), b"hello".to_vec());
+    assert!(
+        fs.entry(&root.join("a.txt.lpart")).is_some(),
+        "只读模式下 put_end 不得删除断点文件"
+    );
 
     let caps = &c.call("info", json!({}))["caps"];
     assert_eq!(caps["read_only"], true);
@@ -1328,10 +1340,19 @@ fn directory_listing_skips_unreadable_dirs_and_does_not_descend_into_links() {
     fs.mark_unreadable(root.join("locked"));
     fs.dir(root.join(".hidden"));
     fs.file(root.join(".hidden/h.txt"), b"h".to_vec());
+    // 指向 root 内的目录链接与文件链接应正常归类（目录链接不递归，文件链接按目标大小列出）；
+    // 指向 root 外的链接应被跳过，既不泄露元信息也不中断 BatchGet。
+    fs.dir(root.join(".linked_target"));
+    fs.file(root.join(".linked_target/in.txt"), b"oo".to_vec());
     fs.dir(base().join("outside_dir"));
-    fs.file(base().join("outside_dir/o.txt"), b"oo".to_vec());
-    fs.link(root.join("join_link"), base().join("outside_dir"));
-    fs.link(root.join("file_link"), base().join("outside_dir/o.txt"));
+    fs.file(base().join("outside_dir/o.txt"), b"secret".to_vec());
+    fs.link(root.join("join_link"), root.join(".linked_target"));
+    fs.link(root.join("file_link"), root.join(".linked_target/in.txt"));
+    fs.link(root.join("outside_dir_link"), base().join("outside_dir"));
+    fs.link(
+        root.join("outside_file_link"),
+        base().join("outside_dir/o.txt"),
+    );
     fs.link(root.join("dead_link"), base().join("nowhere.txt"));
     let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
     let mut c = Connector::new(ctx);
@@ -1785,5 +1806,125 @@ fn put_file_caps_huge_nstreams_and_handles_max_size() {
     assert_eq!(resumed["ok"], true, "{resumed:?}");
     assert_eq!(resumed["resume"], true);
     assert_eq!(resumed["ranges"].as_array().unwrap().len(), 64);
+    c.bye();
+}
+
+#[test]
+fn sidecar_cannot_escape_root_or_delete_directory() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    // 在 --root 外放置同名 <root>.lpart 目录与目标文件。
+    let outside_lpart = base().join("root.lpart");
+    fs.dir(&outside_lpart);
+    fs.file(outside_lpart.join("keep.txt"), b"safe".to_vec());
+    let outside_secret = base().join("outside_secret.json");
+    fs.file(
+        &outside_secret,
+        br#"{"size":4,"nstreams":1,"done":[]}"#.to_vec(),
+    );
+    fs.file(root.join("linked.bin"), b"1234".to_vec());
+    fs.link(root.join("linked.bin.lpart"), &outside_secret);
+    // root 内存在名为 dir_sidecar.bin.lpart 的普通目录，put_file / put_end 均不得递归删除它。
+    fs.file(root.join("dir_sidecar.bin"), b"abcd".to_vec());
+    fs.dir(root.join("dir_sidecar.bin.lpart"));
+    fs.file(
+        root.join("dir_sidecar.bin.lpart/inside.txt"),
+        b"keep".to_vec(),
+    );
+
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // path == "." 时 sidecar 落在 root 外的 <root>.lpart，必须拒绝，不得删除外部目录。
+    let end_root = c.call("put_end", json!({"path": ".", "size": 0}));
+    assert_eq!(end_root["ok"], false, "{end_root:?}");
+    assert!(end_root["error"].as_str().unwrap().contains("权限"));
+    assert_eq!(file_content(&fs, &outside_lpart.join("keep.txt")), b"safe");
+
+    // 指向 root 外文件的 .lpart 符号链接必须被拒绝，既不能续传也不能覆盖外部文件。
+    let put_linked = c.call("put_file", json!({"path": "linked.bin", "size": 4}));
+    assert_eq!(put_linked["ok"], false, "{put_linked:?}");
+    assert!(put_linked["error"].as_str().unwrap().contains("权限"));
+    assert_eq!(
+        file_content(&fs, &outside_secret),
+        br#"{"size":4,"nstreams":1,"done":[]}"#
+    );
+
+    // 同名 .lpart 目录：put_file 拒绝且保留目录，put_end 跳过清理且保留目录。
+    let put_dir = c.call("put_file", json!({"path": "dir_sidecar.bin", "size": 4}));
+    assert_eq!(put_dir["ok"], false, "{put_dir:?}");
+    assert!(put_dir["error"].as_str().unwrap().contains("目录"));
+    assert_eq!(
+        file_content(&fs, &root.join("dir_sidecar.bin.lpart/inside.txt")),
+        b"keep"
+    );
+
+    let end_dir = c.call("put_end", json!({"path": "dir_sidecar.bin", "size": 4}));
+    assert_eq!(end_dir["ok"], true, "{end_dir:?}");
+    assert_eq!(
+        file_content(&fs, &root.join("dir_sidecar.bin.lpart/inside.txt")),
+        b"keep"
+    );
+    c.bye();
+
+    // --root 尚未创建时，put_file(".") 同样不得在 root 外写/删 <root>.lpart。
+    let fresh_fs = Arc::new(MemFs::new());
+    fresh_fs.dir(base());
+    let fresh_root = base().join("fresh");
+    let fresh_lpart = base().join("fresh.lpart");
+    fresh_fs.file(&fresh_lpart, b"keep-outside".to_vec());
+    let fresh_ctx = make_ctx(fresh_fs.clone(), "pw", Some(fresh_root), false, false);
+    let mut fc = Connector::new(fresh_ctx);
+    fc.auth("pw");
+    let res = fc.call("put_file", json!({"path": ".", "size": 3}));
+    assert_eq!(res["ok"], false, "{res:?}");
+    assert!(res["error"].as_str().unwrap().contains("权限"));
+    assert_eq!(file_content(&fresh_fs, &fresh_lpart), b"keep-outside");
+    fc.bye();
+}
+
+#[test]
+fn get_begin_skips_out_of_root_file_links_so_batch_get_succeeds() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(root.join("dir"));
+    fs.file(root.join("dir/a.txt"), b"aaa".to_vec());
+    fs.file(root.join("dir/z.txt"), b"zzz".to_vec());
+    fs.file(base().join("secret.txt"), b"top-secret".to_vec());
+    fs.link(root.join("dir/leak.txt"), base().join("secret.txt"));
+
+    let ctx = make_ctx(fs, "pw", Some(root), false, false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
+    let begin = c.call("get_begin", json!({"path": "dir"}));
+    assert_eq!(begin["ok"], true, "{begin:?}");
+    let mut listed: Vec<String> = begin["batch"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| entry["rel"].as_str().unwrap().to_owned())
+        .collect();
+    listed.sort();
+    assert_eq!(listed, ["a.txt", "z.txt"]);
+    assert_eq!(begin["total"], 6);
+
+    let token = begin["token"].as_str().unwrap().to_owned();
+    let mut conn = DataConn::start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
+    let mut received = std::collections::BTreeMap::new();
+    while let Some((rel, size)) = ratdesk_proto::batch::read_entry_header(&mut conn.client).unwrap()
+    {
+        let mut buf = vec![0u8; size as usize];
+        conn.client.read_exact(&mut buf).unwrap();
+        received.insert(rel, buf);
+    }
+    let reply = conn.recv_json();
+    conn.finish();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(received.get("a.txt").map(Vec::as_slice), Some(&b"aaa"[..]));
+    assert_eq!(received.get("z.txt").map(Vec::as_slice), Some(&b"zzz"[..]));
+    assert!(!received.contains_key("leak.txt"));
     c.bye();
 }

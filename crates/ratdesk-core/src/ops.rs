@@ -15,7 +15,7 @@ use crate::fs::{Fs, Meta};
 use crate::platform::{EXEC_OUTPUT_MAX, PlatformError};
 use crate::resume::{Sidecar, sidecar_path};
 use crate::server::ServerCtx;
-use crate::session::{Session, safe_join};
+use crate::session::{Session, check_root, safe_join};
 use crate::settle::PutSettle;
 use crate::tokens::{BatchStats, TokenRec};
 
@@ -35,6 +35,7 @@ pub const NOEXEC_OPS: &[&str] = &[
 /// 能改动被控端的 `exec`、`clip_set`、`msg` 一并拒绝，不能靠 `exec` 绕过。
 pub const READONLY_OPS: &[&str] = &[
     "put_file",
+    "put_end",
     "put_batch",
     "mkdir",
     "mkdirs",
@@ -195,12 +196,9 @@ fn resolve_without_following_last(
 
 fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
+    // 校验 sidecar 同样落在 --root 内，防止 path == root 时产生越界的 <root>.lpart 或跟随越界链接。
+    let sidecar = checked_sidecar(ctx, sess, &path)?;
     let size = arg_u64(args, "size", 0);
-    // 参考实现会先建父目录（py:760-762）：上传到还不存在的目录不应失败。
-    if let Some(parent) = path.parent() {
-        ctx.fs.create_dir_all(parent)?;
-    }
-    let sidecar = sidecar_path(&path);
     // `nstreams` 缺省或为 0 时自动分段；控制端指定了就用它的值。
     let requested = arg_u32(args, "nstreams", 0);
     let auto = || {
@@ -215,6 +213,19 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         // 续传沿用 sidecar 记录的分段数，保证和已完成的分段对得上。
         Some(meta) => (true, meta.nstreams.unwrap_or_else(auto), meta.done),
         None => {
+            if let Ok(meta) = ctx.fs.symlink_metadata(&sidecar)
+                && meta.is_dir
+                && !meta.is_link
+            {
+                return Err(OpError::Msg(format!(
+                    "断点文件位置已存在目录: {}",
+                    sidecar.display()
+                )));
+            }
+            // 参考实现会先建父目录（py:760-762）：上传到还不存在的目录不应失败。
+            if let Some(parent) = path.parent() {
+                ctx.fs.create_dir_all(parent)?;
+            }
             // 全新传输：清空旧文件与旧进度。
             ctx.fs.create_truncate(&path)?;
             if ctx.fs.symlink_metadata(&sidecar).is_ok() {
@@ -230,6 +241,7 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         TokenRec::Put {
             path: path.clone(),
             sidecar,
+            root: sess.root.clone(),
             size,
             nstreams: k,
             ranges: ranges.clone(),
@@ -246,16 +258,30 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
     Ok(out)
 }
 
-/// 读得出、大小一致且目标文件还在，才允许续传。
+/// 读得出、大小一致且目标文件还在，才允许续传；拒绝把目录或符号链接当成断点文件。
 fn read_sidecar(ctx: &ServerCtx, sidecar: &Path, path: &Path, size: u64) -> Option<Sidecar> {
+    let meta = ctx.fs.symlink_metadata(sidecar).ok()?;
+    if meta.is_link || meta.is_dir {
+        return None;
+    }
     let text = ctx.fs.read_to_string(sidecar).ok()?;
     let meta = serde_json::from_str::<Sidecar>(&text).ok()?;
     let usable = meta.size == size && ctx.fs.metadata(path).is_ok();
     usable.then_some(meta)
 }
 
+/// 生成 `<path>.lpart` 路径并在启用 `--root` 时校验其不越界（返回未跟随链接的原始 sidecar 路径）。
+fn checked_sidecar(ctx: &ServerCtx, sess: &Session, path: &Path) -> Result<PathBuf, OpError> {
+    let sidecar = sidecar_path(path);
+    if let Some(root) = &sess.root {
+        check_root(ctx.fs.as_ref(), root, sidecar.clone())?;
+    }
+    Ok(sidecar)
+}
+
 fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResult {
     let path = resolve(ctx, sess, &arg_required(args, "path")?)?;
+    let sidecar = checked_sidecar(ctx, sess, &path)?;
     let expect = arg_u64(args, "size", 0);
     let token = arg_str(args, "token", "");
     let rec = if token.is_empty() {
@@ -269,11 +295,12 @@ fn op_put_end(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpR
     }
     // 按无符号的原始值比对：转成 i64 会把 2^64-1 截成 -1，和「文件不存在」的 -1 相等。
     let actual = ctx.fs.metadata(&path).map(|meta| meta.len).ok();
-    if actual == Some(expect) {
-        let sidecar = sidecar_path(&path);
-        if ctx.fs.symlink_metadata(&sidecar).is_ok()
-            && let Err(error) = ctx.fs.remove_all(&sidecar)
-        {
+    if actual == Some(expect)
+        && let Ok(meta) = ctx.fs.symlink_metadata(&sidecar)
+    {
+        if meta.is_dir && !meta.is_link {
+            eprintln!("跳过清理 {}：路径为目录而非断点文件", sidecar.display());
+        } else if let Err(error) = ctx.fs.remove_all(&sidecar) {
             eprintln!("清理 {} 失败: {error}", sidecar.display());
         }
     }
@@ -298,19 +325,12 @@ fn op_get_begin(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> O
         return Ok(out);
     }
 
-    let mut dirs = Vec::new();
-    let mut batch = Vec::new();
-    let mut big = Vec::new();
-    let mut total = 0u64;
-    walk(
-        ctx.fs.as_ref(),
-        &path,
-        &path,
-        &mut dirs,
-        &mut batch,
-        &mut big,
-        &mut total,
-    );
+    let WalkOut {
+        dirs,
+        mut batch,
+        mut big,
+        mut total,
+    } = walk(ctx.fs.as_ref(), &path, sess.root.as_deref());
 
     // 先查上限、再按 `only` 过滤，顺序同参考实现：小文件过多的目录不会因为带了 `only` 就放过。
     if batch.len() > BATCH_LIMIT {
@@ -557,28 +577,30 @@ fn op_speed_begin(ctx: &ServerCtx, args: &Map<String, Value>) -> OpResult {
     Ok(out)
 }
 
+#[derive(Default)]
+struct WalkOut {
+    dirs: Vec<String>,
+    batch: Vec<(String, u64)>,
+    big: Vec<(String, u64)>,
+    total: u64,
+}
+
 /// 列出 `root` 下的目录、小文件和大文件（`get_begin` 的目录模式）。
 ///
 /// 与参考实现的 `os.walk` 对齐：读不了的子目录和取不到大小的文件直接跳过，不让整个列举失败；
 /// 以 `.` 开头的子目录不进。目录链接（符号链接、junction）只登记进 `dirs`、不进去——
 /// 参考实现在 Windows 上会跟着 junction 一路递归，遇到指向自己的 junction 要到路径超长才停。
-fn walk(
-    fs: &dyn Fs,
-    root: &Path,
-    dir: &Path,
-    dirs: &mut Vec<String>,
-    batch: &mut Vec<(String, u64)>,
-    big: &mut Vec<(String, u64)>,
-    total: &mut u64,
-) {
+/// 启用 `--root`（`limit = Some(...)`）时，指向 `limit` 之外的链接直接跳过，不泄露元信息也不中断 `BatchGet`。
+fn walk(fs: &dyn Fs, root: &Path, limit: Option<&Path>) -> WalkOut {
     // 用显式的栈逐层推进，不用递归：目录树再深也不会把连接线程的栈压爆。
     // 遇到子目录先把它压进栈，下一轮先处理它，访问顺序和递归版、`os.walk` 一样是深度优先。
     // Note: 深目录为什么必须用显式栈，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-connection-threads-never-die.md
-    let Some(entries) = fs.read_dir(dir).ok() else {
-        return;
+    let mut out = WalkOut::default();
+    let Some(entries) = fs.read_dir(root).ok() else {
+        return out;
     };
     let mut stack = vec![WalkFrame {
-        dir: dir.to_path_buf(),
+        dir: root.to_path_buf(),
         entries: entries.into_iter(),
     }];
     while let Some(mut frame) = stack.pop() {
@@ -589,24 +611,28 @@ fn walk(
         let rel = rel_string(root, &path);
         let mut child = None;
         if meta.is_link {
-            // 链接按目标归类：目标取不到（悬空链接、无权限）就跳过，同 os.path.getsize 失败。
-            match fs.metadata(&path) {
-                Ok(target) if target.is_dir => {
-                    if !name.starts_with('.') {
-                        dirs.push(rel);
+            // 启用 --root 时，指向 root 之外的链接直接跳过，既不泄露元信息也不让后续 BatchGet 中断。
+            let within_limit = limit.is_none_or(|r| check_root(fs, r, path.clone()).is_ok());
+            if within_limit {
+                // 链接按目标归类：目标取不到（悬空链接、无权限）就跳过，同 os.path.getsize 失败。
+                match fs.metadata(&path) {
+                    Ok(target) if target.is_dir => {
+                        if !name.starts_with('.') {
+                            out.dirs.push(rel);
+                        }
                     }
+                    Ok(target) => add_file(&rel, target.len, &mut out),
+                    Err(_) => {}
                 }
-                Ok(target) => add_file(&rel, target.len, batch, big, total),
-                Err(_) => {}
             }
         } else if meta.is_dir {
             // 读不了的子目录照样列进 dirs，只是不进去（同 os.walk）。
             if !name.starts_with('.') {
-                dirs.push(rel);
+                out.dirs.push(rel);
                 child = fs.read_dir(&path).ok();
             }
         } else {
-            add_file(&rel, meta.len, batch, big, total);
+            add_file(&rel, meta.len, &mut out);
         }
         // 父目录先放回去，子目录压在它上面：下一轮先处理子目录。
         stack.push(frame);
@@ -617,6 +643,7 @@ fn walk(
             });
         }
     }
+    out
 }
 
 /// 目录遍历里正在列的一层：目录本身和它还没处理的条目。
@@ -625,19 +652,13 @@ struct WalkFrame {
     entries: std::vec::IntoIter<(String, Meta)>,
 }
 
-fn add_file(
-    rel: &str,
-    size: u64,
-    batch: &mut Vec<(String, u64)>,
-    big: &mut Vec<(String, u64)>,
-    total: &mut u64,
-) {
+fn add_file(rel: &str, size: u64, out: &mut WalkOut) {
     if size < BATCH_SMALL_MAX {
-        batch.push((rel.to_owned(), size));
+        out.batch.push((rel.to_owned(), size));
     } else {
-        big.push((rel.to_owned(), size));
+        out.big.push((rel.to_owned(), size));
     }
-    *total += size;
+    out.total += size;
 }
 
 fn rel_string(root: &Path, path: &Path) -> String {
@@ -883,17 +904,8 @@ mod tests {
         let worker = thread::Builder::new()
             .stack_size(STACK)
             .spawn(move || {
-                let mut dirs = Vec::new();
-                walk(
-                    &tree,
-                    &root,
-                    &root,
-                    &mut dirs,
-                    &mut Vec::new(),
-                    &mut Vec::new(),
-                    &mut 0,
-                );
-                let _ = done_tx.send(dirs.len());
+                let out = walk(&tree, &root, None);
+                let _ = done_tx.send(out.dirs.len());
             })
             .unwrap();
         match done_rx.recv_timeout(Duration::from_secs(30)) {
