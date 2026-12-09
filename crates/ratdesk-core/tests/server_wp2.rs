@@ -1748,3 +1748,42 @@ fn info_preserves_system_platform_and_falls_back_when_absent() {
     assert_eq!(info["platform"], "cli");
     c.bye();
 }
+
+#[test]
+fn put_file_caps_huge_nstreams_and_handles_max_size() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // size == u64::MAX 且缺省 nstreams（auto_streams == 6）：split_ranges 不得溢出 panic 或死循环。
+    let max_put = c.call("put_file", json!({"path": "max.bin", "size": u64::MAX}));
+    assert_eq!(max_put["ok"], true, "{max_put:?}");
+    let max_ranges = max_put["ranges"].as_array().unwrap();
+    assert_eq!(max_ranges.len(), 6);
+
+    // 传入极大 nstreams 时必须封顶在 64 段以内，防止分配巨型 Vec OOM。
+    let huge_streams = c.call(
+        "put_file",
+        json!({"path": "huge.bin", "size": 10_000_000_000_000_000u64, "nstreams": u32::MAX}),
+    );
+    assert_eq!(huge_streams["ok"], true, "{huge_streams:?}");
+    assert_eq!(huge_streams["ranges"].as_array().unwrap().len(), 64);
+
+    // 续传 sidecar 里记录的极大 nstreams 同样受上限约束。
+    fs.file(root.join("resume.bin"), Vec::new());
+    fs.file(
+        root.join("resume.bin.lpart"),
+        br#"{"size":10000000000000000,"nstreams":999999999,"done":[]}"#.to_vec(),
+    );
+    let resumed = c.call(
+        "put_file",
+        json!({"path": "resume.bin", "size": 10_000_000_000_000_000u64}),
+    );
+    assert_eq!(resumed["ok"], true, "{resumed:?}");
+    assert_eq!(resumed["resume"], true);
+    assert_eq!(resumed["ranges"].as_array().unwrap().len(), 64);
+    c.bye();
+}

@@ -15,7 +15,9 @@ pub fn split_ranges(size: u64, k: u32) -> Vec<(u64, u64)> {
     let mut ranges = Vec::new();
     let mut off = 0;
     while off < size {
-        let end = (off + step).min(size);
+        // 用饱和加法：size 接近 u64::MAX 且 k >= 2 时 `off + step` 会超过 u64::MAX，
+        // 避免 Debug panic 或 Release 回绕死循环。
+        let end = off.saturating_add(step).min(size);
         ranges.push((off, end - off));
         off = end;
     }
@@ -32,5 +34,25 @@ pub fn auto_streams(size: u64) -> u32 {
         2
     } else {
         1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn split_ranges_handles_u64_max_without_overflow() {
+        for k in [1u32, 2, 6, 17] {
+            let ranges = split_ranges(u64::MAX, k);
+            assert_eq!(ranges.len(), k as usize, "k={k}");
+            let mut cursor = 0u64;
+            for (offset, len) in ranges {
+                assert_eq!(offset, cursor, "k={k}");
+                assert!(len > 0, "k={k}");
+                cursor = cursor.checked_add(len).expect("段长之和不应溢出 u64");
+            }
+            assert_eq!(cursor, u64::MAX, "k={k}");
+        }
     }
 }

@@ -46,6 +46,8 @@ pub const READONLY_OPS: &[&str] = &[
 
 const BATCH_SMALL_MAX: u64 = 8 * 1024 * 1024;
 const BATCH_LIMIT: usize = 20_000;
+/// 单个文件上传/下载允许的最大并发流数（远大于自动分段上限 6），防止恶意请求用极大 nstreams 撑爆内存。
+const MAX_STREAMS: u32 = 64;
 
 /// 处理一条已认证的请求，返回响应对象（总含 `ok`）。
 /// - `op` 先转小写；未知 op、门控拒绝、执行出错都返回 `{"ok":false,"error":..}`，不断开连接。
@@ -222,6 +224,7 @@ fn op_put_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         }
     };
 
+    let k = k.clamp(1, MAX_STREAMS);
     let ranges = split_ranges(size, k);
     let token = ctx.tokens.issue(
         TokenRec::Put {
@@ -400,7 +403,8 @@ fn op_get_file(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> Op
         auto_streams(meta.len)
     } else {
         requested
-    };
+    }
+    .clamp(1, MAX_STREAMS);
     let ranges = split_ranges(meta.len, nstreams);
     let token = ctx.tokens.issue(TokenRec::Get { path }, ctx.clock.now())?;
     let mut out = ok();
