@@ -76,7 +76,7 @@
 ## 验证
 
 - `cargo test -p ratdesk-core --test server_wp2`：`read_only_blocks_writes_and_control`、`caps_follow_the_no_exec_and_read_only_switches`、`speed_and_gates`。
-- `--read-only` 启动被控端，用参考实现的 Python 控制端发 `exec`，应被拒绝；结果见 `docs/STATE_2026-12-04.md`。
+- `--read-only` 启动被控端，用参考实现的 Python 控制端发 `exec`，应被拒绝；结果见 `docs/STATE_2026-12-09.md`。
 
 ## 适用范围
 

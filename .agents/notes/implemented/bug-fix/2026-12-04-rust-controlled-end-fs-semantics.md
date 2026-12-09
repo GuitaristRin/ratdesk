@@ -78,7 +78,7 @@ Rust 被控端的文件操作要对齐参考实现 `pc/ratdesk.py`。PR 初版�
 - `cargo test -p ratdesk-core --lib`：`dots_are_resolved_on_every_platform`、`windows_is_within_handles_drive_roots_and_case`。
 - `cargo test -p ratdesk-platform --test realfs`：在真实临时目录里建 junction，验证跟随与不跟随、目录清单、删除、悬空链接、`root_that_does_not_exist_yet_is_still_a_root` 和 `drive_root_allows_children_and_nonexistent_root_is_case_insensitive`。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`
-- 与参考实现的互操作结果见 `docs/STATE_2026-12-04.md`。
+- 与参考实现的互操作结果见 `docs/STATE_2026-12-09.md`。
 
 ## 适用范围
 

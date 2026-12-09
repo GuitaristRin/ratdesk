@@ -50,7 +50,7 @@
 ## 验证
 
 - `cargo test -p ratdesk-net`：`server_does_not_issue_session_tickets`。
-- 用参考实现的 Python 控制端连 Rust 被控端做回环互操作：上传 5 字节的小文件、4 路并发的 32 MiB、断点续传，核对 `put_end` 大小与落盘文件的 SHA-256；结果见 `docs/STATE_2026-12-04.md`。
+- 用参考实现的 Python 控制端连 Rust 被控端做回环互操作：上传 5 字节的小文件、4 路并发的 32 MiB、断点续传，核对 `put_end` 大小与落盘文件的 SHA-256；结果见 `docs/STATE_2026-12-09.md`。
 
 ## 适用范围
 

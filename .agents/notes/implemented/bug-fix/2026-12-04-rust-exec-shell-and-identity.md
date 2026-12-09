@@ -57,7 +57,7 @@ Rust 被控端的 `exec`（`crates/ratdesk-platform/src/cli.rs` 的 `CliSystem`�
 
 - `cargo test -p ratdesk-platform`：`cli_exec.rs`（真实 shell，含 `timeout_keeps_the_output_produced_before_it` 与类 Unix 的 `signal_exit_code_is_negative`）、`cli::tests::read_capped_retains_prefix_and_drains_remaining_bytes`、`locale.rs` 与 `identity.rs` 的单元测试。
 - `cargo test -p ratdesk-core --test server_wp2`：`zero_means_the_default_for_timeout_and_speed_size`。
-- 用参考实现的 Python 控制端连接 Rust 被控端执行带引号、带中文输出的命令；结果见 `docs/STATE_2026-12-04.md`。
+- 用参考实现的 Python 控制端连接 Rust 被控端执行带引号、带中文输出的命令；结果见 `docs/STATE_2026-12-09.md`。
 
 ## 适用范围
 

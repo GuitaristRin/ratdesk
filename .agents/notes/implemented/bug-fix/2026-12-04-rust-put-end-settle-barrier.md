@@ -57,7 +57,7 @@
 
 - `cargo test -p ratdesk-core --lib settle`：等待节奏的四个单元测试（在途时等待、空闲到头、全部到齐即返回、只记完整段）。
 - `cargo test -p ratdesk-core --test server_wp2`：`put_end_waits_for_in_flight_segments`、`put_get_and_resume`、`resume_keeps_the_stream_count_recorded_in_the_sidecar`、`stream_count_falls_back_to_auto_when_zero`。
-- 与参考实现互操作的续传结果见 `docs/STATE_2026-12-04.md`。
+- 与参考实现互操作的续传结果见 `docs/STATE_2026-12-09.md`。
 
 ## 适用范围
 
