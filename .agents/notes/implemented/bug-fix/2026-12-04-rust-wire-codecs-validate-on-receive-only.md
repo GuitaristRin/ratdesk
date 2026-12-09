@@ -16,7 +16,7 @@
 
 ## 决策
 
-1. **`write_entry_header` 不校验、不改写 `rel`。** 只做 `u32` 长度转换，名字按字节原样写出。`validate_rel` 只留给接收方向（`get_begin` 的清单由被控端自己产生，接收方按 `safe_join` 规则处理）。
+1. **`write_entry_header` 不校验、不改写 `rel`，且 `BatchGet` 读取侧也不走接收规则并严格按声明长度限流。** `write_entry_header` 只做 `u32` 长度转换、原样写出。`data.rs` 的 `BatchGet` 处理服务端自己枚举出的 `files` 清单时，用 `session::join_server_rel`（按 `/` 逐段拼回，保留类 Unix 合法的 `:`、`\`，仍拒绝空段、`.`、`..`、前缀/根组件并执行 `--root` 守卫），而不再调用接收方向的 `safe_join`（否则 `validate_rel` 仍会拦掉类 Unix 文件名）。写条目头前先打开文件，拷贝内容必须用 `file.take(*size)` 限制写出字节数，避免文件在 `get_begin` 之后增长把多余字节写进下一条目的帧头。`validate_rel` 与 `safe_join` 只留给接收来自对端路径的操作（`batch_put`、`mkdirs`）。
 2. **`decode_chunk` 先查 `raw_len` 上界。** 新增 `CHUNK_RAW_MAX = 512 << 20`（同参考实现），超过就回 `ProtoError::TooLarge`，在分配和解压之前。检查位置放在读完 8 字节块头之后、`payload.len()` 校验之前也可以，但**必须在 `with_capacity`/`take` 之前**。
 3. **接收方向的校验一条不少。** 批量条目头：名长 ≤ `REL_MAX`（4096）、必须是 UTF-8、读到一半断开回 `Closed`；帧头：首字节 `0x02`、长度与 `nrect` 相符、`raw_total` 等于矩形面积之和；块头：`comp_len` 与实际负载相符、解压后长度等于 `raw_len`。
 4. **每类畸形都有测试。** `wire_and_msg.rs` 里按「太短 / 标记错 / 长度不符 / 长度超限 / 非 UTF-8 / 解压长度不符」分组，发送方向的「原样」也有一条正向测试（含 `:`、`\`、`C:/x` 等名字）。
@@ -52,7 +52,7 @@
 ## 验证
 
 - `cargo test -p ratdesk-proto --test wire_and_msg`：`batch_entry_headers_are_sent_verbatim`、`malformed_batch_entry_headers_are_rejected`、`malformed_frame_headers_are_rejected`、`malformed_chunks_are_rejected`（含 `raw_len` 超上界）。
-- `cargo test -p ratdesk-core --test server_wp2`：`batch_put_and_get` 等批量路径回归。
+- `cargo test -p ratdesk-core --test server_wp2`：`batch_put_and_get`、`batch_get_caps_at_declared_size_when_file_grows` 与类 Unix 下的 `batch_get_sends_unix_special_filenames_verbatim`。
 - `node .agents/skills/stable-tests/scripts/verify-test-stability.mjs`
 
 ## 适用范围
@@ -61,3 +61,5 @@
 - `crates/ratdesk-proto/src/desktop.rs`
 - `crates/ratdesk-proto/tests/wire_and_msg.rs`
 - `crates/ratdesk-core/src/ops.rs`（`get_begin` 的清单来源）
+- `crates/ratdesk-core/src/data.rs`（`BatchGet` 限长写出与 `join_server_rel`）
+- `crates/ratdesk-core/src/session.rs`（`join_server_rel` 与 `safe_join` 分离）

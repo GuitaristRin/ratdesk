@@ -1585,3 +1585,100 @@ fn zero_means_the_default_for_timeout_and_speed_size() {
     );
     c.bye();
 }
+
+#[test]
+fn dangling_relative_link_with_parent_segments_cannot_escape_root() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    // 相对悬空链接指向尚不存在的子路径再回退到 root 外：解析时必须消解 `..`，不能把它当成 root 内路径放行。
+    fs.link(
+        root.join("escape"),
+        PathBuf::from("nonexistent/../../outside.txt"),
+    );
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    let put = c.call("put_file", json!({"path": "escape", "size": 1}));
+    assert_eq!(put["ok"], false, "{put:?}");
+    assert!(put["error"].as_str().unwrap().contains("权限"), "{put:?}");
+    assert!(fs.entry(&base().join("outside.txt")).is_none());
+    assert!(fs.entry(&root.join("nonexistent/outside.txt")).is_none());
+    c.bye();
+}
+
+#[test]
+fn batch_get_caps_at_declared_size_when_file_grows() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(root.join("dir"));
+    fs.file(root.join("dir/1.txt"), b"aaa".to_vec());
+    fs.file(root.join("dir/2.txt"), b"bbb".to_vec());
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
+    let begin = c.call("get_begin", json!({"path": "dir"}));
+    assert_eq!(begin["kind"], "batch");
+    let token = begin["token"].as_str().unwrap().to_owned();
+    // 模拟 get_begin 之后 1.txt 增长：batch_get 只能写出清单声明的 3 字节，不能破坏后续条目帧同步。
+    fs.file(root.join("dir/1.txt"), b"aaa0123456789".to_vec());
+
+    let mut conn = DataConn::start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
+    let mut got = Vec::new();
+    while let Some((rel, size)) = ratdesk_proto::batch::read_entry_header(&mut conn.client).unwrap()
+    {
+        let mut data = vec![0u8; size as usize];
+        conn.client.read_exact(&mut data).unwrap();
+        got.push((rel, data));
+    }
+    let response = conn.recv_json();
+    conn.finish();
+    assert_eq!(response["ok"], true);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("1.txt".to_owned(), b"aaa".to_vec()),
+            ("2.txt".to_owned(), b"bbb".to_vec()),
+        ]
+    );
+    c.bye();
+}
+
+#[cfg(not(windows))]
+#[test]
+fn batch_get_sends_unix_special_filenames_verbatim() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(root.join("dir"));
+    fs.file(root.join("dir/12:30.txt"), b"colon".to_vec());
+    fs.file(root.join(r"dir/a\b.txt"), b"slash".to_vec());
+    let ctx = make_ctx(fs.clone(), "pw", Some(root), false, false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
+    let begin = c.call("get_begin", json!({"path": "dir"}));
+    let token = begin["token"].as_str().unwrap().to_owned();
+    let mut conn = DataConn::start(&ctx, json!({"token": token, "idx": 0, "k": 1}));
+    let mut got = Vec::new();
+    while let Some((rel, size)) = ratdesk_proto::batch::read_entry_header(&mut conn.client).unwrap()
+    {
+        let mut data = vec![0u8; size as usize];
+        conn.client.read_exact(&mut data).unwrap();
+        got.push((rel, data));
+    }
+    let response = conn.recv_json();
+    conn.finish();
+    assert_eq!(response["ok"], true);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            ("12:30.txt".to_owned(), b"colon".to_vec()),
+            (r"a\b.txt".to_owned(), b"slash".to_vec()),
+        ]
+    );
+    c.bye();
+}

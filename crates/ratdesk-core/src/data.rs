@@ -14,7 +14,7 @@ use serde_json::{Map, Value};
 use crate::fs::Fs;
 use crate::resume::Sidecar;
 use crate::server::{Conn, ServerCtx};
-use crate::session::safe_join;
+use crate::session::{join_server_rel, safe_join};
 use crate::tokens::TokenRec;
 
 /// 文件读写的分块大小（py:64 `CHUNK`）。
@@ -127,10 +127,12 @@ fn handle_inner(
             let idx = usize::try_from(hello.idx.unwrap_or(0)).unwrap_or(0);
             let k = usize::try_from(hello.k.unwrap_or(1)).unwrap_or(1).max(1);
             for (rel, size) in files.iter().skip(idx).step_by(k) {
-                let source = safe_join(ctx.fs.as_ref(), path, rel, root.as_deref())?;
+                let source = join_server_rel(ctx.fs.as_ref(), path, rel, root.as_deref())?;
+                let file = ctx.fs.open_read(&source)?;
                 batch::write_entry_header(conn, rel, *size).map_err(proto_io)?;
-                let mut file = ctx.fs.open_read(&source)?;
-                let copied = io::copy(&mut file, &mut *conn)?;
+                // 严格限制写出字节数不超过条目头声明的 size（同 Get 与参考实现 py:1120），
+                // 避免文件在 get_begin 之后增长时把多余字节写进下一条目的帧头。
+                let copied = io::copy(&mut file.take(*size), &mut *conn)?;
                 if copied != *size {
                     return Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,

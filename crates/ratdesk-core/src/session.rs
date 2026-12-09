@@ -16,11 +16,12 @@ impl Session {
     /// 有 root 时 cwd 从 root 开始，否则从进程当前目录开始。
     pub fn new(root: Option<PathBuf>, process_cwd: PathBuf) -> Self {
         let root = root.map(|r| {
-            if r.is_absolute() {
+            let joined = if r.is_absolute() {
                 r
             } else {
                 process_cwd.join(r)
-            }
+            };
+            display_path(dots_resolved(joined))
         });
         let cwd = root.clone().unwrap_or(process_cwd);
         Self { root, cwd }
@@ -94,7 +95,7 @@ fn display_path(path: PathBuf) -> PathBuf {
 }
 
 /// 把批量传输的相对路径安全地拼到 `base` 下（规则见 `ratdesk_proto::batch::validate_rel`），
-/// 设了 root 时再做一次越界检查。
+/// 设了 root 时再做一次越界检查。用于接收来自控制端的不可信路径（`batch_put`、`mkdirs`）。
 pub fn safe_join(fs: &dyn Fs, base: &Path, rel: &str, root: Option<&Path>) -> io::Result<PathBuf> {
     let parts = ratdesk_proto::batch::validate_rel(rel).map_err(|_| {
         io::Error::new(
@@ -105,6 +106,48 @@ pub fn safe_join(fs: &dyn Fs, base: &Path, rel: &str, root: Option<&Path>) -> io
     let mut path = base.to_path_buf();
     for part in parts {
         path.push(part);
+    }
+    match root {
+        Some(root) => check_root(fs, root, path),
+        None => Ok(path),
+    }
+}
+
+/// 把服务端自己列出的目录清单相对路径（以 `/` 分隔）拼回 `base` 下，供 `batch_get` 读取。
+///
+/// 与 [`safe_join`] 的区别是保留类 Unix 合法文件名里的 `:` 与 `\`（不调用接收方向的 `validate_rel`），
+/// 仍拒绝空段、`.`、`..` 以及任何带前缀或根目录的组件；设了 `root` 时仍做越界检查。
+/// Note: 为什么发送方向不走 `validate_rel`，见 .agents/notes/implemented/bug-fix/2026-12-04-rust-wire-codecs-validate-on-receive-only.md
+pub fn join_server_rel(
+    fs: &dyn Fs,
+    base: &Path,
+    rel: &str,
+    root: Option<&Path>,
+) -> io::Result<PathBuf> {
+    if rel.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("非法相对路径: {rel:?}"),
+        ));
+    }
+    let mut path = base.to_path_buf();
+    for part in rel.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("非法相对路径: {rel:?}"),
+            ));
+        }
+        let mut components = Path::new(part).components();
+        match (components.next(), components.next()) {
+            (Some(Component::Normal(name)), None) => path.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("非法相对路径: {rel:?}"),
+                ));
+            }
+        }
     }
     match root {
         Some(root) => check_root(fs, root, path),
@@ -163,23 +206,34 @@ fn resolve_lenient(fs: &dyn Fs, path: &Path, depth: usize) -> io::Result<PathBuf
     } else {
         canonical_parent.join(target)
     };
+    // 目标存在时优先交由文件系统解析（保留中间链接的真实语义）；不存在时再做词法消解，
+    // 否则 `nonexistent/../../outside` 里的 `..` 会因 `file_name()` 为 None 被静默丢弃。
+    if let Ok(canonical) = fs.canonicalize(&target) {
+        return Ok(canonical);
+    }
+    let target = dots_resolved(target);
     resolve_lenient(fs, &target, depth + 1)
 }
 
 fn is_within(root: &Path, candidate: &Path) -> bool {
-    if candidate == root {
-        return true;
-    }
     #[cfg(windows)]
     {
         let root = root.to_string_lossy().to_lowercase();
         let candidate = candidate.to_string_lossy().to_lowercase();
-        let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
-        candidate.starts_with(&prefix)
+        if candidate == root {
+            return true;
+        }
+        // 盘符根目录（如 `\\?\c:\`）已经自带尾随分隔符，不能再拼一个 `\` 变成 `\\?\c:\\`。
+        if root.ends_with(std::path::MAIN_SEPARATOR) {
+            candidate.starts_with(&root)
+        } else {
+            let prefix = format!("{root}{}", std::path::MAIN_SEPARATOR);
+            candidate.starts_with(&prefix)
+        }
     }
     #[cfg(not(windows))]
     {
-        candidate.starts_with(root)
+        candidate == root || candidate.starts_with(root)
     }
 }
 
@@ -201,5 +255,28 @@ mod tests {
         );
         assert_eq!(dots_resolved(PathBuf::from("/a/..")), PathBuf::from("/"));
         assert_eq!(dots_resolved(PathBuf::from("/")), PathBuf::from("/"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_is_within_handles_drive_roots_and_case() {
+        assert!(is_within(Path::new(r"\\?\C:\"), Path::new(r"\\?\C:\")));
+        assert!(is_within(
+            Path::new(r"\\?\C:\"),
+            Path::new(r"\\?\c:\Windows")
+        ));
+        assert!(!is_within(Path::new(r"\\?\C:\"), Path::new(r"\\?\D:\a")));
+        assert!(is_within(
+            Path::new(r"\\?\C:\FreshRoot"),
+            Path::new(r"\\?\C:\freshroot")
+        ));
+        assert!(is_within(
+            Path::new(r"\\?\C:\FreshRoot"),
+            Path::new(r"\\?\C:\freshroot\sub")
+        ));
+        assert!(!is_within(
+            Path::new(r"\\?\C:\FreshRoot"),
+            Path::new(r"\\?\C:\FreshRoot2")
+        ));
     }
 }

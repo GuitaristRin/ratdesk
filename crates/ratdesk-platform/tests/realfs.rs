@@ -289,3 +289,46 @@ fn root_that_does_not_exist_yet_is_still_a_root() {
     let outside = session.resolve(&RealFs, "..").unwrap_err();
     assert_eq!(outside.kind(), io::ErrorKind::PermissionDenied, "{outside}");
 }
+
+#[cfg(windows)]
+#[test]
+fn drive_root_allows_children_and_nonexistent_root_is_case_insensitive() {
+    use std::path::{Component, PathBuf};
+
+    let dir = TempDir::new();
+    // 构造当前临时目录所在盘符的根目录（如 `C:\`），盘符根的 canonicalize 自带尾随反斜杠。
+    let mut drive_root = PathBuf::new();
+    for component in dir.path().components() {
+        match component {
+            Component::Prefix(_) | Component::RootDir => drive_root.push(component.as_os_str()),
+            _ => break,
+        }
+    }
+    let drive_session = Session::new(Some(drive_root.clone()), drive_root);
+    let resolved = drive_session
+        .resolve(&RealFs, dir.path().to_str().unwrap())
+        .expect("盘符根目录下的子路径应当放行");
+    assert_eq!(
+        resolved.to_string_lossy().to_lowercase(),
+        dir.path().to_string_lossy().to_lowercase()
+    );
+
+    // 尚不存在的 `--root` 在 Windows 上比较自身路径时同样不区分大小写，但不能放行同前缀的兄弟目录。
+    let fresh = dir.path().join("FreshCaseRoot");
+    let fresh_session = Session::new(Some(fresh.clone()), dir.path().to_path_buf());
+    let lower = dir.path().join("freshcaseroot");
+    assert!(
+        fresh_session
+            .resolve(&RealFs, lower.to_str().unwrap())
+            .is_ok(),
+        "仅大小写不同的未建 root 自身路径应当放行"
+    );
+    let sibling = dir.path().join("freshcaseroot2");
+    assert_eq!(
+        fresh_session
+            .resolve(&RealFs, sibling.to_str().unwrap())
+            .unwrap_err()
+            .kind(),
+        io::ErrorKind::PermissionDenied
+    );
+}
