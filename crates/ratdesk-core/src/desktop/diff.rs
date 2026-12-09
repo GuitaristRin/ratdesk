@@ -1,4 +1,5 @@
 //! 瓦片差分：64 px 瓦片比较前后两屏，合并成变化矩形（py:3278–3335）。
+#![allow(unused_variables, dead_code)]
 
 use ratdesk_proto::desktop::Rect;
 

@@ -1,5 +1,6 @@
 //! 控制端逻辑：认证、请求、上传 / 下载 / 批量 / 测速编排（spec §4、§5）。
 //! 网络连接由 [`Dialer`] 提供（net 实现直连和中继），本模块不碰 socket。
+#![allow(unused_variables, dead_code)]
 
 use std::io;
 

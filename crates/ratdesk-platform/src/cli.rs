@@ -9,7 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use ratdesk_core::platform::{ExecOutput, PResult, PlatformError, System};
+use ratdesk_core::platform::{EXEC_OUTPUT_MAX, ExecOutput, PResult, PlatformError, System};
 use serde_json::{Map, Value};
 
 /// 无桌面环境的系统能力。
@@ -31,19 +31,17 @@ impl System for CliSystem {
         let stderr = child.stderr.take();
         let (stdout_tx, stdout_rx) = mpsc::channel();
         let (stderr_tx, stderr_rx) = mpsc::channel();
-        if let Some(mut pipe) = stdout {
+        if let Some(pipe) = stdout {
             thread::spawn(move || {
-                let mut data = Vec::new();
-                let _ = pipe.read_to_end(&mut data);
+                let data = read_capped(pipe, EXEC_OUTPUT_MAX);
                 let _ = stdout_tx.send(data);
             });
         } else {
             let _ = stdout_tx.send(Vec::new());
         }
-        if let Some(mut pipe) = stderr {
+        if let Some(pipe) = stderr {
             thread::spawn(move || {
-                let mut data = Vec::new();
-                let _ = pipe.read_to_end(&mut data);
+                let data = read_capped(pipe, EXEC_OUTPUT_MAX);
                 let _ = stderr_tx.send(data);
             });
         } else {
@@ -150,5 +148,40 @@ fn shell_command(cmd: &str) -> Command {
         let mut command = Command::new("sh");
         command.arg("-c").arg(cmd);
         command
+    }
+}
+
+/// 读完管道直到 EOF，但只保留前 `cap` 字节；超出部分继续读出并丢弃，
+/// 既防止子进程写满管道阻塞，也防止大输出命令把被控端内存撑爆。
+fn read_capped<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(kept.len());
+                if room > 0 {
+                    kept.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    kept
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn read_capped_retains_prefix_and_drains_remaining_bytes() {
+        let total: Vec<u8> = (0..65_536u32).map(|i| (i % 251) as u8).collect();
+        let mut cursor = Cursor::new(total.as_slice());
+        let kept = read_capped(&mut cursor, 1024);
+        assert_eq!(kept, &total[..1024]);
+        // 管道中剩余字节必须全部排空，避免子进程卡在写管道上。
+        assert_eq!(cursor.position() as usize, total.len());
     }
 }

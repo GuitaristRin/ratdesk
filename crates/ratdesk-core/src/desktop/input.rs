@@ -1,4 +1,5 @@
 //! 输入循环（C→S）：解析 InputEvent，注入键鼠，更新共享状态并唤醒画面流（spec §6.3；py:3709–3810）。
+#![allow(unused_variables, dead_code)]
 
 use std::sync::Arc;
 

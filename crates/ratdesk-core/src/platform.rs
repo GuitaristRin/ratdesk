@@ -70,6 +70,10 @@ pub trait Clipboard: Send {
     fn set_text(&mut self, text: &str) -> PResult<()>;
 }
 
+/// `exec` 单路输出（stdout / stderr 各自）保留的最大字节数（spec §4.4；8 MiB）。
+/// 平台实现读取管道时应按此上限截断并排空剩余字节，避免大输出命令在返回前触发 OOM。
+pub const EXEC_OUTPUT_MAX: usize = 8 * 1024 * 1024;
+
 /// `exec` 的结果（spec §4.4）。
 #[derive(Debug, Clone, Default)]
 pub struct ExecOutput {

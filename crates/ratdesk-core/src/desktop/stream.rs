@@ -1,5 +1,6 @@
 //! 画面流循环（S→C）：抓屏 → 差分 → 编码 → 发送，变化驱动、输入唤醒、auto 自适应缩放、
 //! 暂停 / 恢复、光标与剪贴板通知（spec §6.2；py:3459–3700）。
+#![allow(unused_variables, dead_code)]
 
 use std::sync::Arc;
 

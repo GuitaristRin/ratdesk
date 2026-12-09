@@ -1682,3 +1682,69 @@ fn batch_get_sends_unix_special_filenames_verbatim() {
     );
     c.bye();
 }
+
+#[test]
+fn info_preserves_system_platform_and_falls_back_when_absent() {
+    struct OsInfoSystem;
+    impl System for OsInfoSystem {
+        fn exec(&self, _cmd: &str, _cwd: &Path, _timeout: Duration) -> PResult<ExecOutput> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn decode_output(&self, bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        fn screenshot_png(&self) -> PResult<Vec<u8>> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn msgbox(&self, _text: &str) -> PResult<()> {
+            Err(PlatformError::Unsupported("unused".into()))
+        }
+        fn info(&self) -> Map<String, Value> {
+            let mut out = Map::new();
+            out.insert("platform".into(), "windows".into());
+            out
+        }
+    }
+
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+
+    // 平台实现提供了操作系统名时，info.platform 必须保留它，不能被 Platform::name ("cli") 覆盖。
+    let ctx_os = Arc::new(ServerCtx {
+        config: ServerConfig {
+            password: "pw".into(),
+            root: Some(root.clone()),
+            no_exec: false,
+            read_only: false,
+            app_version: "rust-test".into(),
+        },
+        fs: fs.clone(),
+        platform: Arc::new(Platform {
+            name: "cli",
+            capturer: None,
+            injector: None,
+            clipboard: None,
+            system: Box::new(OsInfoSystem),
+        }),
+        clock: Arc::new(FakeClock::default()),
+        tokens: Tokens::default(),
+        lockout: Lockout::default(),
+        desktop: DesktopRegistry::default(),
+        process_cwd: base(),
+    });
+    let mut c = Connector::new(ctx_os);
+    c.auth("pw");
+    let info = c.call("info", json!({}));
+    assert_eq!(info["platform"], "windows");
+    assert_eq!(info["caps"]["platform"], "cli");
+    c.bye();
+
+    // 平台实现未提供时回退到 Platform::name。
+    let ctx_fallback = make_ctx(fs, "pw", Some(root), false, false);
+    let mut c = Connector::new(ctx_fallback);
+    c.auth("pw");
+    let info = c.call("info", json!({}));
+    assert_eq!(info["platform"], "cli");
+    c.bye();
+}

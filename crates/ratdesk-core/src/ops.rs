@@ -12,7 +12,7 @@ use serde_json::{Map, Value, json};
 
 use crate::desktop::{DesktopShared, DesktopState, quality};
 use crate::fs::{Fs, Meta};
-use crate::platform::PlatformError;
+use crate::platform::{EXEC_OUTPUT_MAX, PlatformError};
 use crate::resume::{Sidecar, sidecar_path};
 use crate::server::ServerCtx;
 use crate::session::{Session, safe_join};
@@ -46,7 +46,6 @@ pub const READONLY_OPS: &[&str] = &[
 
 const BATCH_SMALL_MAX: u64 = 8 * 1024 * 1024;
 const BATCH_LIMIT: usize = 20_000;
-const EXEC_CAP: usize = 8 * 1024 * 1024;
 
 /// 处理一条已认证的请求，返回响应对象（总含 `ok`）。
 /// - `op` 先转小写；未知 op、门控拒绝、执行出错都返回 `{"ok":false,"error":..}`，不断开连接。
@@ -418,8 +417,8 @@ fn op_exec(ctx: &ServerCtx, sess: &Session, args: &Map<String, Value>) -> OpResu
         .platform
         .system
         .exec(&cmd, &sess.cwd, Duration::from_secs(timeout))?;
-    let stdout = &output.stdout[..output.stdout.len().min(EXEC_CAP)];
-    let stderr = &output.stderr[..output.stderr.len().min(EXEC_CAP)];
+    let stdout = &output.stdout[..output.stdout.len().min(EXEC_OUTPUT_MAX)];
+    let stderr = &output.stderr[..output.stderr.len().min(EXEC_OUTPUT_MAX)];
     let elapsed = (output.elapsed.as_secs_f64() * 100.0).round() / 100.0;
     let mut out = ok();
     out.insert("code".into(), output.code.into());
@@ -521,16 +520,17 @@ fn op_info(ctx: &ServerCtx, sess: &Session) -> Map<String, Value> {
     out.extend(ctx.platform.system.info());
     out.insert("host".into(), ctx.platform.system.host_name().into());
     out.insert("user".into(), ctx.platform.system.user_name().into());
-    out.insert("platform".into(), ctx.platform.name.into());
+    // 保留平台实现写入的操作系统描述（如 windows / linux）；未提供时再回退到平台能力名。
+    out.entry("platform")
+        .or_insert_with(|| ctx.platform.name.into());
     // 现有 Python 控制端无条件读取 info.python；Rust 端填自己的版本串，避免它 KeyError。
     out.insert("python".into(), ctx.config.app_version.clone().into());
-    out.insert(
-        "cpu".into(),
+    out.entry("cpu").or_insert_with(|| {
         std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1)
-            .into(),
-    );
+            .into()
+    });
     out.insert("cwd".into(), path_text(&sess.cwd).into());
     // caps 同时反映平台能力和 --read-only / --no-exec 策略，控制端据此置灰不可用的入口。
     out.insert(

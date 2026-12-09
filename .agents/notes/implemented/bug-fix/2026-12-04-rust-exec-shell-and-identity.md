@@ -20,7 +20,7 @@ Rust 被控端的 `exec`（`crates/ratdesk-platform/src/cli.rs` 的 `CliSystem`�
 2. **解码顺序对齐参考实现。** `ratdesk_platform::locale::decode_command_output`：先严格按 UTF-8（git 一类工具的输出）；失败后依次尝试 GBK（代码页 936）、系统 ANSI 代码页、系统 OEM 代码页；最后退到 latin-1（对任何字节都成立，不会出替换符）。Windows 上用系统的 `MultiByteToWideChar` 并带 `MB_ERR_INVALID_CHARS`，这样不合法的字节序列才算失败、才会试下一个代码页；标准库不带编码表，不引入第三方的。类 Unix 平台只有 UTF-8 和 latin-1 两档。
 3. **身份信息走系统接口。** `ratdesk_platform::identity`：Windows 用 `GetComputerNameW`、`GetUserNameW`；Linux 读 `/proc/sys/kernel/hostname`，并经 `/proc/self/status` 里的 Uid 查 `/etc/passwd`。都取不到才退回环境变量，再不行是 `unknown`。`System` trait 的默认实现仍然是读环境变量，只给没有平台实现的测试替身用。
 4. **平台实现覆盖 `host_name` / `user_name`。** `CliSystem` 覆盖了这两个方法；以后 Windows、X11 的 `System` 实现也要覆盖，不要依赖默认实现。
-5. **超时与退出码照参考实现（py:867–886）。** `exec` 超时时杀子进程，回 `code:-1`：`out` 是超时前已经产出的 stdout（不能丢），`err` 是 `TIMEOUT after <N>s` 紧接着原 stderr、中间不加换行。类 Unix 上被信号终止时 `code` 是负的信号号（`ExitStatusExt::signal`，同 Python 的 `returncode`）；取不到退出码才是 -1。`timeout` 写的是 `int(a.get("timeout") or 3600)`：缺省和显式的 0 都按 3600，不是「0 = 不限」。`GetUserNameW` 的缓冲是 `UNLEN + 1`（256 + 结尾 NUL），只给 256 时正好差一位。
+5. **超时、退出码与输出内存上限照参考实现（py:867–886）。** `exec` 超时时杀子进程，回 `code:-1`：`out` 是超时前已经产出的 stdout（不能丢），`err` 是 `TIMEOUT after <N>s` 紧接着原 stderr、中间不加换行。类 Unix 上被信号终止时 `code` 是负的信号号（`ExitStatusExt::signal`，同 Python 的 `returncode`）；取不到退出码才是 -1。`timeout` 写的是 `int(a.get("timeout") or 3600)`：缺省和显式的 0 都按 3600，不是「0 = 不限」。`GetUserNameW` 的缓冲是 `UNLEN + 1`（256 + 结尾 NUL），只给 256 时正好差一位。读取子进程 stdout / stderr 管道必须按 `ratdesk_core::platform::EXEC_OUTPUT_MAX`（8 MiB）有界缓存并排空剩余字节，禁止 `read_to_end` 无界读入内存后再截断。
 
 ### 正确做法
 
@@ -55,7 +55,7 @@ Rust 被控端的 `exec`（`crates/ratdesk-platform/src/cli.rs` 的 `CliSystem`�
 
 ## 验证
 
-- `cargo test -p ratdesk-platform`：`cli_exec.rs`（真实 shell，含 `timeout_keeps_the_output_produced_before_it` 与类 Unix 的 `signal_exit_code_is_negative`）、`locale.rs` 与 `identity.rs` 的单元测试。
+- `cargo test -p ratdesk-platform`：`cli_exec.rs`（真实 shell，含 `timeout_keeps_the_output_produced_before_it` 与类 Unix 的 `signal_exit_code_is_negative`）、`cli::tests::read_capped_retains_prefix_and_drains_remaining_bytes`、`locale.rs` 与 `identity.rs` 的单元测试。
 - `cargo test -p ratdesk-core --test server_wp2`：`zero_means_the_default_for_timeout_and_speed_size`。
 - 用参考实现的 Python 控制端连接 Rust 被控端执行带引号、带中文输出的命令；结果见 `docs/STATE_2026-12-04.md`。
 
