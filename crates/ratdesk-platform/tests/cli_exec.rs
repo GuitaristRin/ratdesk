@@ -173,6 +173,20 @@ fn timeout_keeps_the_output_produced_before_it() {
     );
 }
 
+#[test]
+fn exec_handles_max_duration_without_instant_overflow() {
+    let dir = TempDir::new();
+    let output = exec_bounded("echo ok", dir.path(), Duration::MAX);
+    assert_eq!(output.code, 0, "{output:?}");
+    assert_eq!(
+        CliSystem
+            .decode_output(&output.stdout)
+            .trim_end()
+            .to_owned(),
+        "ok"
+    );
+}
+
 /// 类 Unix：被信号终止的进程，退出码是负的信号号，同参考实现的 `returncode`。
 #[cfg(unix)]
 #[test]

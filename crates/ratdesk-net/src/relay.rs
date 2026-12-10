@@ -149,6 +149,10 @@ fn client_register(
     targets: TargetMap,
     sessions: Arc<Mutex<HashMap<String, Session>>>,
 ) -> io::Result<()> {
+    if hello.session.is_empty() {
+        reject(&mut sock, "missing session");
+        return Ok(());
+    }
     let Some(target) = lock(&targets).get(&hello.id).cloned() else {
         reject(&mut sock, "target offline");
         return Ok(());
@@ -177,10 +181,21 @@ fn client_register(
         let _ = target.set_write_timeout(Some(DIAL_TIMEOUT));
         let res = write_line(&mut *target, &dial);
         let _ = target.set_write_timeout(None);
+        if res.is_err() {
+            // 通知写失败或超时说明目标长连接已失效：主动 shutdown 唤醒 target_register 退出。
+            let _ = target.shutdown(Shutdown::Both);
+        }
         res
     };
     if notify.is_err() {
         lock(&sessions).remove(&hello.session);
+        let mut map = lock(&targets);
+        if map
+            .get(&hello.id)
+            .is_some_and(|current| Arc::ptr_eq(current, &target))
+        {
+            map.remove(&hello.id);
+        }
     }
     Ok(())
 }
@@ -583,5 +598,71 @@ mod tests {
         let expected: std::collections::BTreeSet<String> =
             (0..N).map(|idx| format!("sess-{idx:02}")).collect();
         assert_eq!(received, expected);
+    }
+
+    #[test]
+    fn client_register_rejects_empty_session() {
+        let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+        let lsn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = lsn.local_addr().unwrap();
+        let mut peer = TcpStream::connect(addr).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let (sock, _) = lsn.accept().unwrap();
+
+        let hello = Hello {
+            role: Role::Client,
+            id: "AB12CD".to_owned(),
+            session: String::new(),
+            auth: String::new(),
+        };
+        client_register(sock, hello, Arc::clone(&targets), Arc::clone(&sessions)).unwrap();
+        let line = read_line(&mut peer).unwrap();
+        let reply: Reply = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply.ok, Some(false));
+        assert_eq!(reply.error.as_deref(), Some("missing session"));
+        assert!(lock(&sessions).is_empty());
+    }
+
+    #[test]
+    fn client_register_evicts_dead_target_on_notify_failure() {
+        let target_lsn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target_addr = target_lsn.local_addr().unwrap();
+        let target_peer = TcpStream::connect(target_addr).unwrap();
+        let (target_tx, _) = target_lsn.accept().unwrap();
+        // 关闭本地写端并丢弃对端，制造必定失败的写目标连接。
+        let _ = target_tx.shutdown(Shutdown::Both);
+        drop(target_peer);
+
+        let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+        lock(&targets).insert("AB12CD".to_owned(), Arc::new(Mutex::new(target_tx)));
+        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let client_lsn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client_addr = client_lsn.local_addr().unwrap();
+        let _client_peer = TcpStream::connect(client_addr).unwrap();
+        let (client_sock, _) = client_lsn.accept().unwrap();
+
+        let hello = Hello {
+            role: Role::Client,
+            id: "AB12CD".to_owned(),
+            session: "dead-sess".to_owned(),
+            auth: String::new(),
+        };
+        client_register(
+            client_sock,
+            hello,
+            Arc::clone(&targets),
+            Arc::clone(&sessions),
+        )
+        .unwrap();
+        assert!(
+            !lock(&sessions).contains_key("dead-sess"),
+            "通知目标失败后应立即清理 session"
+        );
+        assert!(
+            !lock(&targets).contains_key("AB12CD"),
+            "通知目标失败后应立即移出失联 target，避免阻塞重连"
+        );
     }
 }

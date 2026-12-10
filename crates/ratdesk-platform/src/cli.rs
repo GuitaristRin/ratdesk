@@ -22,7 +22,7 @@ pub struct CliSystem;
 impl System for CliSystem {
     fn exec(&self, cmd: &str, cwd: &Path, timeout: Duration) -> PResult<ExecOutput> {
         let start = Instant::now();
-        let deadline = start + timeout;
+        let deadline = start.checked_add(timeout);
         let mut command = shell_command(cmd);
         let mut child = command
             .current_dir(cwd)
@@ -56,8 +56,11 @@ impl System for CliSystem {
         loop {
             match child.try_wait() {
                 Ok(Some(status)) => {
-                    let mut out = recv_until(&stdout_rx, deadline);
-                    let mut err = recv_until(&stderr_rx, deadline);
+                    // 子进程已正常退出：管道写端若已关闭，给读取线程至少 PIPE_DRAIN_GRACE 完成排空，
+                    // 避免子进程在 deadline 边缘正常退出时因调度抖动被误判为超时。
+                    let pipe_deadline = pipe_deadline_after_exit(Instant::now(), deadline);
+                    let mut out = recv_until(&stdout_rx, pipe_deadline);
+                    let mut err = recv_until(&stderr_rx, pipe_deadline);
                     if out.is_none() || err.is_none() {
                         // shell 已退出但后台孙进程仍占着管道写端并拖过超时：杀整棵进程树并按超时返回。
                         tree.terminate(&mut child);
@@ -88,7 +91,7 @@ impl System for CliSystem {
                     return Err(PlatformError::Os(error.to_string()));
                 }
             }
-            if Instant::now() >= deadline {
+            if deadline.is_some_and(|limit| Instant::now() >= limit) {
                 tree.terminate(&mut child);
                 let grace = Instant::now() + PIPE_DRAIN_GRACE;
                 let out = recv_until(&stdout_rx, grace).unwrap_or_default();
@@ -174,6 +177,11 @@ fn shell_command(cmd: &str) -> Command {
         command.arg("-c").arg(cmd);
         command
     }
+}
+
+fn pipe_deadline_after_exit(now: Instant, deadline: Option<Instant>) -> Instant {
+    let floor = now + PIPE_DRAIN_GRACE;
+    deadline.map_or(floor, |limit| limit.max(floor))
 }
 
 fn recv_until(rx: &mpsc::Receiver<Vec<u8>>, deadline: Instant) -> Option<Vec<u8>> {
@@ -370,5 +378,20 @@ mod tests {
             inner: Cursor::new(b"hello world"),
         };
         assert_eq!(read_capped(&mut reader, 64), b"hello world");
+    }
+
+    #[test]
+    fn pipe_deadline_after_exit_preserves_drain_grace() {
+        let now = Instant::now();
+        // 子进程刚好贴近 deadline 退出时，仍保留至少 PIPE_DRAIN_GRACE 供读取线程收尾。
+        assert_eq!(
+            pipe_deadline_after_exit(now, Some(now)),
+            now + PIPE_DRAIN_GRACE
+        );
+        // 剩余 timeout 更充裕时沿用更晚的 deadline。
+        let later = now + Duration::from_secs(60);
+        assert_eq!(pipe_deadline_after_exit(now, Some(later)), later);
+        // 极大 timeout 导致 deadline 溢出为 None 时同样有界。
+        assert_eq!(pipe_deadline_after_exit(now, None), now + PIPE_DRAIN_GRACE);
     }
 }
