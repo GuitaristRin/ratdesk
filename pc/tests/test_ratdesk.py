@@ -1014,6 +1014,12 @@ class TestServerClientRelayAndDesktop(_IsolatedServerBase):
             def close(self):
                 pass
 
+        cur_n = {"n": 0}
+
+        def _fake_cursor_state():
+            cur_n["n"] += 1
+            return ("arrow", 1, 2, True) if cur_n["n"] == 1 else ("hand", 3, 4, True)
+
         cli = ratdesk.Cli(ratdesk.DirectTransport("127.0.0.1", srv["port"]), "TestPass#2026", trust=True)
         try:
             with mock.patch.object(ratdesk, "_DESKTOP_OK", True), \
@@ -1022,8 +1028,8 @@ class TestServerClientRelayAndDesktop(_IsolatedServerBase):
                     mock.patch.object(ratdesk, "_monitors_or_default", return_value=monitors, create=True), \
                     mock.patch.object(ratdesk, "_physical_desktop", return_value=(16, 16), create=True), \
                     mock.patch.object(ratdesk, "_capture_block_state", return_value=("locked", "锁屏"), create=True), \
-                    mock.patch.object(ratdesk, "cursor_shape", side_effect=["arrow", "hand"] + ["hand"] * 40, create=True), \
-                    mock.patch.object(ratdesk, "cursor_state", side_effect=[("arrow", 1, 2, True), ("hand", 3, 4, True)] + [("hand", 3, 4, True)] * 40, create=True), \
+                    mock.patch.object(ratdesk, "cursor_shape", side_effect=lambda: _fake_cursor_state()[0], create=True), \
+                    mock.patch.object(ratdesk, "cursor_state", side_effect=_fake_cursor_state, create=True), \
                     mock.patch.object(ratdesk, "clip_get_text", return_value="srv-clip", create=True), \
                     mock.patch.object(ratdesk, "clip_set_text", return_value=None, create=True), \
                     mock.patch.object(ratdesk, "inject_move_abs", side_effect=lambda x, y: injected.append(("mm", x, y)), create=True), \

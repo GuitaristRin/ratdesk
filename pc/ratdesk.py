@@ -5352,8 +5352,8 @@ class Cli:
             th.join()
         if not res["down"] or not res["up"]:
             raise ConnectionError("测速未完成")
-        down = sum(b for b, _ in res["down"]) / max(e for _, e in res["down"]) / 1e6
-        up = sum(b for b, _ in res["up"]) / max(e for _, e in res["up"]) / 1e6
+        down = sum(b for b, _ in res["down"]) / max(max(e for _, e in res["down"]), 1e-6) / 1e6
+        up = sum(b for b, _ in res["up"]) / max(max(e for _, e in res["up"]), 1e-6) / 1e6
         return down, up
 
 
