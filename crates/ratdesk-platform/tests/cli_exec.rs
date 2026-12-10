@@ -195,3 +195,54 @@ fn signal_exit_code_is_negative() {
     let output = exec_bounded("kill -9 $$", dir.path(), EXEC_TIMEOUT);
     assert_eq!(output.code, -9, "{output:?}");
 }
+
+/// 类 Unix：shell 自身先退出、但后台孙进程仍占着 stdout 管道并超过超时时，
+/// 仍必须终止进程组并按超时返回，不能无限阻塞在管道排空上。
+#[cfg(unix)]
+#[test]
+fn background_grandchild_holding_pipe_is_terminated_on_timeout() {
+    let dir = TempDir::new();
+    let output = exec_bounded(
+        "echo bg-before; sleep 30 &",
+        dir.path(),
+        Duration::from_millis(500),
+    );
+    assert_eq!(output.code, -1, "{output:?}");
+    assert!(
+        output.elapsed < Duration::from_secs(10),
+        "后台孙进程占管道超时后应立即被终止，实际耗时 {:?}",
+        output.elapsed
+    );
+    assert_eq!(
+        CliSystem.decode_output(&output.stdout).trim_end(),
+        "bg-before"
+    );
+    assert!(
+        output.stderr.starts_with(b"TIMEOUT after 0s"),
+        "{:?}",
+        output.stderr
+    );
+}
+
+#[test]
+fn cli_system_metadata_and_unsupported_gui_ops() {
+    use ratdesk_core::platform::PlatformError;
+
+    let info = CliSystem.info();
+    assert_eq!(
+        info.get("platform").and_then(|v| v.as_str()),
+        Some(std::env::consts::OS)
+    );
+    assert!(info.get("cpu").and_then(|v| v.as_u64()).unwrap_or(0) >= 1);
+    assert!(!CliSystem.host_name().trim().is_empty());
+    assert!(!CliSystem.user_name().trim().is_empty());
+
+    assert!(matches!(
+        CliSystem.screenshot_png(),
+        Err(PlatformError::Unsupported(_))
+    ));
+    assert!(matches!(
+        CliSystem.msgbox("hello"),
+        Err(PlatformError::Unsupported(_))
+    ));
+}

@@ -104,6 +104,14 @@ mod tests {
         assert!(!user_name().trim().is_empty());
     }
 
+    #[test]
+    fn env_first_skips_missing_and_picks_first_present() {
+        assert_eq!(env_first(&["RATDESK_TEST_MISSING_ENV_KEY_XYZ"]), None);
+        // PATH 在所有平台的测试进程里都存在且非空，不改动进程全局环境变量即可验证回退查找逻辑。
+        let found = env_first(&["RATDESK_TEST_MISSING_ENV_KEY_XYZ", "PATH"]);
+        assert!(found.is_some_and(|value| !value.trim().is_empty()));
+    }
+
     #[cfg(windows)]
     #[test]
     fn windows_identity_comes_from_the_system_api() {

@@ -61,7 +61,7 @@ pub fn decode_code_page(bytes: &[u8], code_page: u32) -> Option<String> {
     String::from_utf16(&wide).ok()
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -70,6 +70,7 @@ mod tests {
         assert_eq!(decode_command_output("中文 ok".as_bytes()), "中文 ok");
     }
 
+    #[cfg(windows)]
     #[test]
     fn gbk_bytes_decode_through_code_page_936() {
         // 「中文」的 GBK 编码；显式指定代码页，结果不依赖测试机的区域设置。
@@ -79,6 +80,7 @@ mod tests {
         );
     }
 
+    #[cfg(windows)]
     #[test]
     fn incomplete_leading_byte_is_rejected() {
         // 936 下 0xD6 是双字节的首字节，单独出现属于非法序列，不能悄悄解成别的东西。

@@ -94,3 +94,68 @@ fn max_scale_rule() {
     assert_eq!(quality::max_scale(1280, &m(2560)), 2);
     assert_eq!(quality::max_scale(800, &m(3840)), 4, "上限 4");
 }
+
+#[test]
+fn quality_presets_match_spec() {
+    use ratdesk_proto::msg::Quality;
+
+    let auto = quality::preset(Quality::Auto);
+    let hd = quality::preset(Quality::Hd);
+    let fluent = quality::preset(Quality::Fluent);
+    let eco = quality::preset(Quality::Eco);
+
+    assert_eq!(auto, hd);
+    assert_eq!(auto.scale, 1);
+    assert_eq!(auto.fps_max, quality::FPS_MAX);
+    assert_eq!(auto.zlib_level, 1);
+
+    assert_eq!(fluent.scale, 2);
+    assert_eq!(fluent.fps_max, quality::FPS_MAX);
+    assert_eq!(fluent.zlib_level, 1);
+
+    assert_eq!(eco.scale, 2);
+    assert_eq!(eco.fps_max, 10);
+    assert_eq!(eco.zlib_level, 6);
+}
+
+#[test]
+fn desktop_registry_enforces_max_streams_and_release_saturates() {
+    use ratdesk_core::desktop::{DesktopRegistry, MAX_STREAMS};
+
+    let reg = DesktopRegistry::default();
+    for _ in 0..MAX_STREAMS {
+        assert!(reg.acquire());
+    }
+    assert!(!reg.acquire(), "达到 MAX_STREAMS 后应拒绝新的桌面流");
+    reg.release();
+    assert!(reg.acquire(), "释放一个名额后应能再次占用");
+    for _ in 0..=MAX_STREAMS + 2 {
+        reg.release();
+    }
+    assert!(reg.acquire(), "多余的 release 不应把计数减成下溢");
+}
+
+#[test]
+fn system_clock_is_monotonic_and_platform_error_formats_cleanly() {
+    use ratdesk_core::clock::{Clock, SystemClock};
+    use ratdesk_core::platform::PlatformError;
+
+    let clock = SystemClock::default();
+    let t1 = clock.now();
+    let t2 = clock.now();
+    assert!(t2 >= t1);
+
+    assert_eq!(
+        PlatformError::Unsupported("无截图".into()).to_string(),
+        "无截图"
+    );
+    assert_eq!(
+        PlatformError::Blocked {
+            reason: "locked".into(),
+            msg: "已锁屏".into()
+        }
+        .to_string(),
+        "已锁屏"
+    );
+    assert_eq!(PlatformError::Os("失败".into()).to_string(), "失败");
+}

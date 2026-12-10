@@ -217,4 +217,17 @@ mod tests {
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
     }
+
+    #[test]
+    fn pin_session_fingerprint_records_matches_and_rejects_mismatch() {
+        let slot = Mutex::new(None);
+        pin_session_fingerprint(&slot, "fp-one".into()).unwrap();
+        // 相同指纹允许通过。
+        pin_session_fingerprint(&slot, "fp-one".into()).unwrap();
+        // 数据连接换了不同指纹必须被拒绝。
+        let err = pin_session_fingerprint(&slot, "fp-two".into()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied, "{err}");
+        assert!(err.to_string().contains("fp-one"), "{err}");
+        assert!(err.to_string().contains("fp-two"), "{err}");
+    }
 }

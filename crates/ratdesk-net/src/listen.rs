@@ -58,28 +58,34 @@ pub fn serve(
                 continue;
             }
         };
-        let peer = match tcp.peer_addr() {
-            Ok(peer) => peer,
-            Err(_) => continue,
-        };
-        if !allowed(&opts.allow, peer.ip()) {
-            eprintln!("拒绝连接：{} 不在 --allow 白名单", peer.ip());
-            continue;
-        }
-        let ctx = ctx.clone();
-        let tls = tls.clone();
-        thread::spawn(move || {
-            let mut conn = match accept_tls(tcp, &tls, HANDSHAKE_TIMEOUT) {
-                Ok(conn) => conn,
-                Err(e) => {
-                    eprintln!("TLS 握手失败 {}: {e}", peer.ip());
-                    return;
-                }
-            };
-            handle_connection(&ctx, &mut conn, &peer.ip().to_string());
-        });
+        handle_accepted(tcp, &opts.allow, ctx.clone(), tls.clone());
     }
     Ok(())
+}
+
+fn handle_accepted(
+    tcp: std::net::TcpStream,
+    allow: &[String],
+    ctx: Arc<ServerCtx>,
+    tls: Arc<rustls::ServerConfig>,
+) -> Option<thread::JoinHandle<()>> {
+    let Ok(peer) = tcp.peer_addr() else {
+        return None;
+    };
+    if !allowed(allow, peer.ip()) {
+        eprintln!("拒绝连接：{} 不在 --allow 白名单", peer.ip());
+        return None;
+    }
+    Some(thread::spawn(move || {
+        let mut conn = match accept_tls(tcp, &tls, HANDSHAKE_TIMEOUT) {
+            Ok(conn) => conn,
+            Err(e) => {
+                eprintln!("TLS 握手失败 {}: {e}", peer.ip());
+                return;
+            }
+        };
+        handle_connection(&ctx, &mut conn, &peer.ip().to_string());
+    }))
 }
 
 fn allowed(allow: &[String], ip: IpAddr) -> bool {
@@ -206,5 +212,200 @@ mod tests {
         let shown = format!("{opts:?}");
         assert!(!shown.contains("hunter2"), "{shown}");
         assert!(shown.contains("<redacted>"), "{shown}");
+    }
+
+    #[test]
+    fn serve_rejects_busy_port_and_handle_accepted_enforces_allowlist() {
+        use std::io::Read;
+        use std::net::TcpStream;
+        use std::path::{Path, PathBuf};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        use ratdesk_core::client::Dialer;
+        use ratdesk_core::clock::SystemClock;
+        use ratdesk_core::desktop::DesktopRegistry;
+        use ratdesk_core::fs::{Fs, Meta, ReadSeek, WriteSeek};
+        use ratdesk_core::lockout::Lockout;
+        use ratdesk_core::platform::{ExecOutput, PResult, Platform, PlatformError, System};
+        use ratdesk_core::server::ServerConfig;
+        use ratdesk_core::tokens::Tokens;
+        use ratdesk_proto::{auth, wire};
+
+        struct DummyFs;
+        impl Fs for DummyFs {
+            fn metadata(&self, _p: &Path) -> io::Result<Meta> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn symlink_metadata(&self, _p: &Path) -> io::Result<Meta> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn read_dir(&self, _p: &Path) -> io::Result<Vec<(String, Meta)>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn create_dir_all(&self, _p: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn remove_all(&self, _p: &Path) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn canonicalize(&self, _p: &Path) -> io::Result<PathBuf> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn open_read(&self, _p: &Path) -> io::Result<Box<dyn ReadSeek>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn open_rw(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn create_truncate(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn read_to_string(&self, _p: &Path) -> io::Result<String> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+            fn write_string(&self, _p: &Path, _s: &str) -> io::Result<()> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+        }
+
+        struct DummySystem;
+        impl System for DummySystem {
+            fn exec(&self, _cmd: &str, _cwd: &Path, _timeout: Duration) -> PResult<ExecOutput> {
+                Err(PlatformError::Unsupported("unused".into()))
+            }
+            fn decode_output(&self, bytes: &[u8]) -> String {
+                String::from_utf8_lossy(bytes).into_owned()
+            }
+            fn screenshot_png(&self) -> PResult<Vec<u8>> {
+                Err(PlatformError::Unsupported("unused".into()))
+            }
+            fn msgbox(&self, _text: &str) -> PResult<()> {
+                Err(PlatformError::Unsupported("unused".into()))
+            }
+            fn info(&self) -> serde_json::Map<String, serde_json::Value> {
+                serde_json::Map::new()
+            }
+        }
+
+        let generated = rcgen::generate_simple_self_signed(vec!["ratdesk".to_owned()]).unwrap();
+        let cert_der = generated.cert.der().to_vec();
+        let bundle = crate::cert::CertBundle {
+            fingerprint: auth::fingerprint(&cert_der),
+            cert_der,
+            key_der: generated.signing_key.serialize_der(),
+            key_kind: crate::cert::KeyKind::Pkcs8,
+        };
+        let tls = crate::tls::server_config(&bundle).unwrap();
+        let ctx = Arc::new(ServerCtx {
+            config: ServerConfig {
+                password: "pw".into(),
+                root: None,
+                no_exec: false,
+                read_only: false,
+                app_version: "test".into(),
+            },
+            fs: Arc::new(DummyFs),
+            platform: Arc::new(Platform {
+                name: "cli",
+                capturer: None,
+                injector: None,
+                clipboard: None,
+                system: Box::new(DummySystem),
+            }),
+            clock: Arc::new(SystemClock::default()),
+            tokens: Tokens::default(),
+            lockout: Lockout::default(),
+            desktop: DesktopRegistry::default(),
+            process_cwd: PathBuf::from("."),
+        });
+
+        // 1. 已被占用的端口必须响亮报错。
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = busy.local_addr().unwrap();
+        let err = serve(
+            Arc::clone(&ctx),
+            ListenOptions {
+                bind: busy_addr,
+                allow: Vec::new(),
+                relay: None,
+                ident: "AB12CD".into(),
+            },
+            Arc::clone(&tls),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("无法监听"), "{err}");
+
+        // 2. 白名单外的 IP 直接拒绝（不建线程、立即关连接）。
+        let mut denied_cli = TcpStream::connect(busy_addr).unwrap();
+        denied_cli
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (denied_srv, _) = busy.accept().unwrap();
+        assert!(
+            handle_accepted(
+                denied_srv,
+                &["10.0.0.0/8".to_owned()],
+                Arc::clone(&ctx),
+                Arc::clone(&tls),
+            )
+            .is_none()
+        );
+        let mut buf = [0u8; 8];
+        assert_eq!(denied_cli.read(&mut buf).unwrap(), 0);
+
+        // 3. 白名单内 IP：TLS 握手成功并进入 handle_connection。
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ratdesk-listen-allow-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let known_hosts = temp_dir.join("known_hosts.json");
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let accept_ctx = Arc::clone(&ctx);
+        let accept_tls_cfg = Arc::clone(&tls);
+        let accept_thread = thread::spawn(move || {
+            let (srv_tcp, _) = busy.accept().unwrap();
+            let handle = handle_accepted(
+                srv_tcp,
+                &["127.0.0.0/8".to_owned()],
+                accept_ctx,
+                accept_tls_cfg,
+            )
+            .expect("回环地址在白名单内应被放行");
+            handle.join().unwrap();
+            let _ = done_tx.send(());
+        });
+
+        let dialer = crate::dial::DirectDialer {
+            host: "127.0.0.1".into(),
+            port: busy_addr.port(),
+            known_hosts,
+            trust_new: true,
+            fingerprint: Arc::default(),
+        };
+        let mut conn = dialer.dial().unwrap();
+        conn.set_timeout(Some(Duration::from_secs(5))).unwrap();
+        wire::write_json(
+            &mut *conn,
+            &serde_json::json!({"op": "auth1", "nc": "00", "ver": 1}),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        let reply = wire::read_json(&mut *conn).unwrap();
+        assert_eq!(reply.get("ok").and_then(|v| v.as_bool()), Some(false));
+        drop(conn);
+
+        done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("服务端连接线程应在客户端断开后退出");
+        accept_thread.join().unwrap();
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

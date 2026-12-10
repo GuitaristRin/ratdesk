@@ -184,10 +184,17 @@ fn listing_reports_links_and_refuses_unreadable_dirs() {
     assert_eq!(entries.len(), 3);
     assert!(entries["real"].is_dir && !entries["real"].is_link);
     assert!(entries["locked"].is_dir && !entries["locked"].is_link);
-    // 目录链接带链接标记；Windows 上同时带目录位（ls 里显示成文件夹），大小为 0。
+    // 目录链接带链接标记；Windows 上 junction 带目录位（ls 里显示成文件夹，大小为 0），
+    // 类 Unix 上符号链接不是目录，大小为链接目标路径长度（与参考实现 os.lstat 一致）。
     assert!(entries["link"].is_link);
     assert_eq!(entries["link"].is_dir, cfg!(windows));
-    assert_eq!(entries["link"].len, 0);
+    if cfg!(windows) {
+        assert_eq!(entries["link"].len, 0);
+    } else {
+        let own = RealFs.symlink_metadata(&link).unwrap();
+        assert_eq!(entries["link"].len, own.len);
+        assert_eq!(entries["link"].len, real.as_os_str().len() as u64);
+    }
 
     let guard = unreadable(&locked);
     match RealFs.read_dir(&locked) {
@@ -330,5 +337,47 @@ fn drive_root_allows_children_and_nonexistent_root_is_case_insensitive() {
             .unwrap_err()
             .kind(),
         io::ErrorKind::PermissionDenied
+    );
+}
+
+#[test]
+fn file_io_and_text_helpers_roundtrip() {
+    use std::io::{Read, Seek, SeekFrom, Write};
+
+    let dir = TempDir::new();
+    let nested = dir.path().join("a").join("b");
+    RealFs.create_dir_all(&nested).unwrap();
+    let file = nested.join("data.bin");
+
+    {
+        let mut w = RealFs.create_truncate(&file).unwrap();
+        w.write_all(b"0123456789").unwrap();
+    }
+    {
+        let mut rw = RealFs.open_rw(&file).unwrap();
+        rw.seek(SeekFrom::Start(3)).unwrap();
+        rw.write_all(b"ABC").unwrap();
+    }
+    {
+        let mut r = RealFs.open_read(&file).unwrap();
+        let mut buf = Vec::new();
+        r.read_to_end(&mut buf).unwrap();
+        assert_eq!(buf, b"012ABC6789");
+    }
+
+    let text = nested.join("note.txt");
+    RealFs.write_string(&text, "你好 RatDesk").unwrap();
+    assert_eq!(RealFs.read_to_string(&text).unwrap(), "你好 RatDesk");
+
+    // 截断覆盖已存在文件，并删除普通文件。
+    {
+        let mut w = RealFs.create_truncate(&file).unwrap();
+        w.write_all(b"xy").unwrap();
+    }
+    assert_eq!(RealFs.metadata(&file).unwrap().len, 2);
+    RealFs.remove_all(&file).unwrap();
+    assert_eq!(
+        RealFs.metadata(&file).unwrap_err().kind(),
+        io::ErrorKind::NotFound
     );
 }

@@ -4,17 +4,22 @@
 #![allow(clippy::unwrap_used)]
 
 use std::fs;
-use std::io;
+use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use ratdesk_core::client::Dialer;
+use ratdesk_core::server::Conn;
 use ratdesk_net::cert::{CertBundle, KeyKind, load_or_create};
-use ratdesk_net::dial::parse_relay;
+use ratdesk_net::dial::{DirectDialer, connect_bounded, parse_relay, probe_direct};
 use ratdesk_net::tls::{TlsConn, accept_tls, connect_tls, server_config};
 use ratdesk_net::tofu::{Verdict, check, record, verify};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// 系统临时目录下的独立目录，离开作用域时删除——断言失败的路径上也会删。
 /// 里面会有测试生成的私钥文件，不能留在磁盘上。
@@ -26,7 +31,8 @@ impl TempDir {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("ratdesk-{tag}-{nanos}"));
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("ratdesk-{tag}-{nanos}-{seq}"));
         fs::create_dir_all(&dir).unwrap();
         Self(dir)
     }
@@ -271,4 +277,171 @@ fn accept_tls_enables_tcp_nodelay() {
 
     assert!(server_nodelay, "accept_tls 必须开启 TCP_NODELAY");
     assert!(client_nodelay, "connect_tls 必须开启 TCP_NODELAY");
+}
+
+#[test]
+fn direct_dialer_roundtrip_pins_fingerprint_and_rejects_swap() {
+    let dir = TempDir::new("direct-dialer");
+    let cert_a = load_or_create(&dir.path().join("a")).unwrap();
+    let cert_b = load_or_create(&dir.path().join("b")).unwrap();
+    let tls_a = server_config(&cert_a).unwrap();
+    let tls_b = server_config(&cert_b).unwrap();
+    let known_hosts = dir.path().join("known_hosts.json");
+
+    let run_echo_server =
+        |cfg: Arc<rustls::ServerConfig>| -> (u16, mpsc::Receiver<()>, thread::JoinHandle<()>) {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let (done_tx, done_rx) = mpsc::channel();
+            let handle = thread::spawn(move || {
+                if let Ok((tcp, _)) = listener.accept()
+                    && let Ok(mut conn) = accept_tls(tcp, &cfg, Duration::from_secs(5))
+                {
+                    let _ = conn.set_timeout(Some(Duration::from_secs(5)));
+                    let mut buf = [0u8; 4];
+                    if conn.read_exact(&mut buf).is_ok() {
+                        let _ = conn.write_all(&buf);
+                        let _ = conn.flush();
+                    }
+                }
+                let _ = done_tx.send(());
+            });
+            (port, done_rx, handle)
+        };
+
+    // 1. 首次连接 trust_new=false 必须被拒。
+    let (port0, rx0, srv0) = run_echo_server(Arc::clone(&tls_a));
+    let untrusted = DirectDialer {
+        host: "127.0.0.1".into(),
+        port: port0,
+        known_hosts: known_hosts.clone(),
+        trust_new: false,
+        fingerprint: Arc::default(),
+    };
+    assert!(untrusted.dial().is_err());
+    rx0.recv_timeout(Duration::from_secs(5)).unwrap();
+    srv0.join().unwrap();
+
+    // 2. 首次连接 trust_new=true 成功，验证 TlsConn 双向读写并固定会话指纹。
+    let (port1, rx1, srv1) = run_echo_server(Arc::clone(&tls_a));
+    let mut dialer = DirectDialer {
+        host: "127.0.0.1".into(),
+        port: port1,
+        known_hosts: known_hosts.clone(),
+        trust_new: true,
+        fingerprint: Arc::default(),
+    };
+    let mut conn = dialer.dial().unwrap();
+    assert_eq!(
+        dialer.fingerprint().as_deref(),
+        Some(cert_a.fingerprint.as_str())
+    );
+    conn.set_timeout(Some(Duration::from_secs(5))).unwrap();
+    conn.write_all(b"ping").unwrap();
+    conn.flush().unwrap();
+    let mut reply = [0u8; 4];
+    conn.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"ping");
+    drop(conn);
+    rx1.recv_timeout(Duration::from_secs(5)).unwrap();
+    srv1.join().unwrap();
+
+    // 3. 换用另一把证书（即使端口不同、known_hosts 无该端口记录且 trust_new=true）：
+    //    控制连接已固定会话指纹，数据连接必须将 trust_new 置为 false 并拒绝未知新证书。
+    let (port2, rx2, srv2) = run_echo_server(Arc::clone(&tls_b));
+    dialer.port = port2;
+    assert!(
+        dialer.dial().is_err(),
+        "会话指纹固定后，后续连接不允许再信任未知新证书"
+    );
+    rx2.recv_timeout(Duration::from_secs(5)).unwrap();
+    srv2.join().unwrap();
+}
+
+#[test]
+fn probe_direct_and_connect_bounded_cover_success_and_failure() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    assert!(probe_direct("127.0.0.1", port));
+    assert!(connect_bounded("127.0.0.1", port, Duration::from_secs(2)).is_ok());
+
+    // 语法非法的地址与已关闭的回环端口均返回 false / Err（不触发外部 DNS）。
+    assert!(!probe_direct(":::invalid", 47777));
+    assert!(connect_bounded(":::invalid", 47777, Duration::from_millis(200)).is_err());
+    drop(listener);
+    assert!(!probe_direct("127.0.0.1", port));
+    assert!(connect_bounded("127.0.0.1", port, Duration::from_millis(500)).is_err());
+}
+
+#[test]
+fn cert_error_paths_and_unix_key_permissions() {
+    // 1. 仅存在证书文件（缺私钥）-> 报错不覆盖。
+    let dir_only_cert = TempDir::new("cert-only");
+    fs::write(dir_only_cert.path().join("server_cert.pem"), "dummy").unwrap();
+    let err = load_or_create(dir_only_cert.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("不完整"), "{err}");
+
+    // 2. 仅存在私钥文件（缺证书）-> 报错不覆盖。
+    let dir_only_key = TempDir::new("key-only");
+    fs::write(dir_only_key.path().join("server_key.pem"), "dummy").unwrap();
+    let err = load_or_create(dir_only_key.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+    // 3. 证书文件为空 -> InvalidData。
+    let dir_empty_cert = TempDir::new("cert-empty");
+    fs::write(dir_empty_cert.path().join("server_cert.pem"), "").unwrap();
+    fs::write(dir_empty_key_path(&dir_empty_cert), "").unwrap();
+    let err = load_or_create(dir_empty_cert.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("证书文件为空"), "{err}");
+
+    // 4. 合法证书 + 空私钥文件 -> InvalidData。
+    let dir_valid = TempDir::new("cert-valid-src");
+    let _ = load_or_create(dir_valid.path()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(dir_valid.path().join("server_key.pem"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "私钥文件在 Unix 上必须为 0600 权限");
+    }
+    let dir_empty_key = TempDir::new("key-empty");
+    fs::copy(
+        dir_valid.path().join("server_cert.pem"),
+        dir_empty_key.path().join("server_cert.pem"),
+    )
+    .unwrap();
+    fs::write(dir_empty_key.path().join("server_key.pem"), "").unwrap();
+    let err = load_or_create(dir_empty_key.path()).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert!(err.to_string().contains("私钥文件为空"), "{err}");
+}
+
+fn dir_empty_key_path(dir: &TempDir) -> PathBuf {
+    dir.path().join("server_key.pem")
+}
+
+#[test]
+fn tofu_handles_whitespace_and_rejects_corrupted_json() {
+    let dir = TempDir::new("tofu-corrupt");
+    let path = dir.path().join("known_hosts.json");
+
+    // 仅空白的文件视为空主机簿。
+    fs::write(&path, "   \n\t  ").unwrap();
+    assert_eq!(
+        verify(&path, "h:1", "aa", true).unwrap(),
+        Verdict::FirstSeen
+    );
+
+    // 损坏 JSON 必须报 InvalidData，绝不当成空文件悄悄覆盖。
+    fs::write(&path, "{corrupted").unwrap();
+    let err = verify(&path, "h:1", "aa", true).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    let err = record(&path, "h:1", "aa").unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    assert_eq!(fs::read_to_string(&path).unwrap(), "{corrupted");
 }

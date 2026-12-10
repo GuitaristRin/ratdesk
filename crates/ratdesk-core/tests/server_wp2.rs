@@ -1928,3 +1928,330 @@ fn get_begin_skips_out_of_root_file_links_so_batch_get_succeeds() {
     assert!(!received.contains_key("leak.txt"));
     c.bye();
 }
+
+#[test]
+fn screen_msg_clipboard_and_desktop_begin_ops() {
+    use ratdesk_core::platform::{Capturer, Clipboard, FrameBuf};
+    use ratdesk_proto::msg::Monitor;
+
+    struct RichSystem {
+        png: Vec<u8>,
+        msg_calls: Arc<Mutex<Vec<String>>>,
+    }
+    impl System for RichSystem {
+        fn exec(&self, _cmd: &str, _cwd: &Path, _timeout: Duration) -> PResult<ExecOutput> {
+            Ok(ExecOutput {
+                code: 0,
+                elapsed: Duration::from_millis(123),
+                stdout: vec![b'a'; ratdesk_core::platform::EXEC_OUTPUT_MAX + 32],
+                stderr: Vec::new(),
+            })
+        }
+        fn decode_output(&self, bytes: &[u8]) -> String {
+            String::from_utf8_lossy(bytes).into_owned()
+        }
+        fn screenshot_png(&self) -> PResult<Vec<u8>> {
+            Ok(self.png.clone())
+        }
+        fn msgbox(&self, text: &str) -> PResult<()> {
+            lock(&self.msg_calls).push(text.to_owned());
+            Ok(())
+        }
+        fn info(&self) -> Map<String, Value> {
+            Map::new()
+        }
+    }
+
+    struct MockClipboard(Option<String>);
+    impl Clipboard for MockClipboard {
+        fn get_text(&mut self) -> PResult<Option<String>> {
+            Ok(self.0.clone())
+        }
+        fn set_text(&mut self, text: &str) -> PResult<()> {
+            self.0 = if text.is_empty() {
+                None
+            } else {
+                Some(text.to_owned())
+            };
+            Ok(())
+        }
+    }
+
+    struct MockCapturer(Vec<Monitor>);
+    impl Capturer for MockCapturer {
+        fn monitors(&mut self) -> PResult<Vec<Monitor>> {
+            Ok(self.0.clone())
+        }
+        fn grab(&mut self, _mon: &Monitor, _scale: u8, _out: &mut FrameBuf) -> PResult<()> {
+            Ok(())
+        }
+        fn cursor_shape(&mut self) -> String {
+            "arrow".into()
+        }
+    }
+
+    let make_rich_ctx =
+        |png: Vec<u8>, read_only: bool| -> (Arc<ServerCtx>, Arc<Mutex<Vec<String>>>) {
+            let fs = Arc::new(MemFs::new());
+            let root = base().join("root");
+            fs.dir(&root);
+            let msg_calls = Arc::new(Mutex::new(Vec::new()));
+            let monitors = vec![Monitor {
+                x: 0,
+                y: 0,
+                w: 2560,
+                h: 1440,
+                primary: true,
+            }];
+            let platform = Arc::new(Platform {
+                name: "x11",
+                capturer: Some(Box::new(move || {
+                    Ok(Box::new(MockCapturer(monitors.clone())))
+                })),
+                injector: None,
+                clipboard: Some(Mutex::new(Box::new(MockClipboard(None)))),
+                system: Box::new(RichSystem {
+                    png,
+                    msg_calls: Arc::clone(&msg_calls),
+                }),
+            });
+            let ctx = Arc::new(ServerCtx {
+                config: ServerConfig {
+                    password: "pw".into(),
+                    root: Some(root.clone()),
+                    no_exec: false,
+                    read_only,
+                    app_version: "rust-test".into(),
+                },
+                fs,
+                platform,
+                clock: Arc::new(FakeClock::default()),
+                tokens: Tokens::default(),
+                lockout: Lockout::default(),
+                desktop: DesktopRegistry::default(),
+                process_cwd: root,
+            });
+            (ctx, msg_calls)
+        };
+
+    // 测试 base64 三种余数（0/1/2）以及 msg、clip_get/set、desktop_begin、exec 截断。
+    for (raw, want_b64) in [
+        (b"Man".to_vec(), "TWFu"),
+        (b"Ma".to_vec(), "TWE="),
+        (b"M".to_vec(), "TQ=="),
+    ] {
+        let (ctx, _) = make_rich_ctx(raw, false);
+        let mut c = Connector::new(ctx);
+        c.auth("pw");
+        let resp = c.call("screen", json!({}));
+        assert_eq!(resp["ok"], true, "{resp:?}");
+        assert_eq!(resp["png"], want_b64);
+        c.bye();
+    }
+
+    let (ctx, msg_calls) = make_rich_ctx(b"PNG!".to_vec(), false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
+    // msgbox
+    assert_eq!(c.call("msg", json!({"text": "你好"}))["ok"], true);
+    assert_eq!(*lock(&msg_calls), vec!["你好".to_owned()]);
+
+    // clipboard: 初始 None -> 报错；set 后 get 返回原文本。
+    let empty_clip = c.call("clip_get", json!({}));
+    assert_eq!(empty_clip["ok"], false);
+    assert_eq!(c.call("clip_set", json!({"text": "复制文本"}))["ok"], true);
+    let got_clip = c.call("clip_get", json!({}));
+    assert_eq!(got_clip["ok"], true);
+    assert_eq!(got_clip["text"], "复制文本");
+
+    // desktop_begin: 验证各画质档、缩放与令牌记录，以及桌面数据连接 WP4 桩路径。
+    let desk = c.call(
+        "desktop_begin",
+        json!({"quality": "fluent", "view_w": 1280}),
+    );
+    assert_eq!(desk["ok"], true, "{desk:?}");
+    assert_eq!(desk["quality"], "fluent");
+    assert_eq!(desk["max_scale"], 2);
+    let desk_token = desk["token"].as_str().unwrap().to_owned();
+    let dconn = DataConn::start(&ctx, json!({"token": desk_token, "mode": "stream"}));
+    dconn.finish();
+
+    // exec 输出超过 EXEC_OUTPUT_MAX 时在服务端安全截断。
+    let ex = c.call("exec", json!({"cmd": "big"}));
+    assert_eq!(ex["ok"], true);
+    assert_eq!(
+        ex["out"].as_str().unwrap().len(),
+        ratdesk_core::platform::EXEC_OUTPUT_MAX
+    );
+    c.bye();
+
+    // --read-only 下的 desktop_begin 允许建立只读会话并设置 force_ro = true。
+    let (ro_ctx, _) = make_rich_ctx(b"PNG!".to_vec(), true);
+    let mut rc = Connector::new(ro_ctx.clone());
+    rc.auth("pw");
+    let ro_desk = rc.call("desktop_begin", json!({"quality": "hd"}));
+    assert_eq!(ro_desk["ok"], true, "{ro_desk:?}");
+    let ro_tok = ro_desk["token"].as_str().unwrap();
+    let rec = ro_ctx.tokens.get(ro_tok, Duration::ZERO).unwrap();
+    let ratdesk_core::tokens::TokenRec::Desktop(shared) = rec.as_ref() else {
+        panic!("应为 Desktop 令牌");
+    };
+    let state = lock(&shared.state);
+    assert!(state.ro && state.force_ro);
+    assert_eq!(state.cur_scale, 1);
+    drop(state);
+    rc.bye();
+
+    // 无图形能力平台：clip_get / clip_set / desktop_begin 均返回明确错误。
+    let plain_fs = Arc::new(MemFs::new());
+    plain_fs.dir(base());
+    let plain_ctx = make_ctx(plain_fs, "pw", None, false, false);
+    let mut pc = Connector::new(plain_ctx);
+    pc.auth("pw");
+    assert_eq!(pc.call("clip_get", json!({}))["ok"], false);
+    assert_eq!(pc.call("clip_set", json!({"text": "x"}))["ok"], false);
+    assert_eq!(pc.call("desktop_begin", json!({}))["ok"], false);
+    assert_eq!(pc.call("screen", json!({}))["ok"], false);
+    pc.bye();
+}
+
+#[test]
+fn speed_upload_and_data_channel_error_paths() {
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.file(root.join("short.bin"), b"123".to_vec());
+    fs.dir(root.join("bdir"));
+    fs.file(root.join("bdir/f.txt"), b"hello".to_vec());
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx.clone());
+    c.auth("pw");
+
+    // 1. Speed 上传方向（dir = "up"）：发送声明字节数后收到 ok/bytes/elapsed。
+    let sp = c.call("speed_begin", json!({"mb": 1, "dir": "up"}));
+    assert_eq!(sp["ok"], true, "{sp:?}");
+    let sp_tok = sp["token"].as_str().unwrap().to_owned();
+    let sp_size = sp["size"].as_u64().unwrap() as usize;
+    let mut up_conn = DataConn::start(&ctx, json!({"token": sp_tok}));
+    up_conn.client.write_all(&vec![0u8; sp_size]).unwrap();
+    let sp_reply = up_conn.recv_json();
+    up_conn.finish();
+    assert_eq!(sp_reply["ok"], true);
+    assert_eq!(sp_reply["bytes"], sp_size);
+
+    // 2. 无效令牌数据连接静默关闭。
+    let bad_conn = DataConn::start(&ctx, json!({"token": "invalid-token"}));
+    bad_conn.finish();
+
+    // 3. Get 请求的长度超过文件实际字节数 -> UnexpectedEof 错误路径。
+    let get = c.call("get_file", json!({"path": "short.bin", "nstreams": 1}));
+    let get_tok = get["token"].as_str().unwrap().to_owned();
+    let mut gconn = DataConn::start(&ctx, json!({"token": get_tok, "offset": 0, "length": 100}));
+    let mut got = Vec::new();
+    let _ = gconn.client.read_to_end(&mut got);
+    gconn.finish();
+    assert_eq!(got, b"123");
+
+    // 4. Put 数据流中途截断 -> 不把残缺分段写入 sidecar。
+    let put = c.call(
+        "put_file",
+        json!({"path": "partial.bin", "size": 10, "nstreams": 1}),
+    );
+    let put_tok = put["token"].as_str().unwrap().to_owned();
+    let mut pconn = DataConn::start(&ctx, json!({"token": put_tok, "offset": 0, "length": 10}));
+    pconn.client.write_all(b"1234").unwrap();
+    pconn.client.close();
+    pconn.finish();
+    assert!(
+        fs.entry(&root.join("partial.bin.lpart")).is_none(),
+        "中途截断的分段绝不能写入 sidecar"
+    );
+
+    // 5. BatchPut 中途截断 -> 不发送 ok 回包且不污染 stats。
+    let bput = c.call("put_batch", json!({"path": "bdest"}));
+    let bput_tok = bput["token"].as_str().unwrap().to_owned();
+    let mut bpconn = DataConn::start(&ctx, json!({"token": bput_tok.clone()}));
+    ratdesk_proto::batch::write_entry_header(&mut bpconn.client, "cut.txt", 10).unwrap();
+    bpconn.client.write_all(b"123").unwrap();
+    bpconn.client.close();
+    bpconn.finish();
+    let bend = c.call("put_batch_end", json!({"token": bput_tok}));
+    assert_eq!(bend["ok"], true);
+    assert_eq!(bend["files"], 0);
+
+    // 6. BatchGet 文件在 get_begin 后变短 -> UnexpectedEof 错误路径。
+    let bget = c.call("get_begin", json!({"path": "bdir"}));
+    let bget_tok = bget["token"].as_str().unwrap().to_owned();
+    fs.file(root.join("bdir/f.txt"), b"hi".to_vec());
+    let mut bgconn = DataConn::start(&ctx, json!({"token": bget_tok, "idx": 0, "k": 1}));
+    let mut raw = Vec::new();
+    let _ = bgconn.client.read_to_end(&mut raw);
+    bgconn.finish();
+    c.bye();
+}
+
+#[test]
+fn ops_error_and_edge_branches() {
+    use ratdesk_core::session::{Session, join_server_rel};
+
+    let fs = Arc::new(MemFs::new());
+    let root = base().join("root");
+    fs.dir(&root);
+    fs.file(root.join("plain.txt"), b"abc".to_vec());
+    fs.dir(root.join("sub"));
+    // 循环悬空符号链接，触发 resolve_lenient 深度保护。
+    fs.link(root.join("loop_a"), root.join("loop_b"));
+    fs.link(root.join("loop_b"), root.join("loop_a"));
+
+    let ctx = make_ctx(fs.clone(), "pw", Some(root.clone()), false, false);
+    let mut c = Connector::new(ctx);
+    c.auth("pw");
+
+    // 未知操作、类型不匹配（文件当目录 / 目录当文件）、非法 mkdirs、无效 put_batch_end 令牌。
+    let unk = c.call("not_an_op", json!({}));
+    assert_eq!(unk["ok"], false);
+    assert!(unk["error"].as_str().unwrap().contains("未知操作"));
+
+    let ls_file = c.call("ls", json!({"path": "plain.txt"}));
+    assert_eq!(ls_file["ok"], false);
+    assert!(ls_file["error"].as_str().unwrap().contains("不是目录"));
+
+    let cd_file = c.call("cd", json!({"path": "plain.txt"}));
+    assert_eq!(cd_file["ok"], false);
+    assert!(cd_file["error"].as_str().unwrap().contains("目录不存在"));
+
+    let get_dir = c.call("get_file", json!({"path": "sub"}));
+    assert_eq!(get_dir["ok"], false);
+    assert!(get_dir["error"].as_str().unwrap().contains("不是文件"));
+
+    let bad_mkdirs = c.call("mkdirs", json!({"path": ".", "dirs": ["../escape"]}));
+    assert_eq!(bad_mkdirs["ok"], false);
+    assert!(bad_mkdirs["error"].as_str().unwrap().contains("权限"));
+
+    let bad_bend = c.call("put_batch_end", json!({"token": "missing"}));
+    assert_eq!(bad_bend["ok"], false);
+    assert!(bad_bend["error"].as_str().unwrap().contains("令牌无效"));
+
+    let sp = c.call("speed_begin", json!({"mb": 1}));
+    let wrong_tok = sp["token"].as_str().unwrap();
+    let wrong_bend = c.call("put_batch_end", json!({"token": wrong_tok}));
+    assert_eq!(wrong_bend["ok"], false);
+    assert!(wrong_bend["error"].as_str().unwrap().contains("令牌无效"));
+
+    // 悬空符号链接互相引用必须报层数过多，不能无限递归。
+    let loop_res = c.call("stat", json!({"path": "loop_a"}));
+    assert_eq!(loop_res["ok"], false, "{loop_res:?}");
+
+    c.bye();
+
+    // Session 相对 root 构造 + join_server_rel 拒绝非法段。
+    let rel_sess = Session::new(Some(PathBuf::from("rel-root")), base());
+    assert_eq!(rel_sess.root, Some(base().join("rel-root")));
+    for bad in ["", ".", "..", "a//b", "a/../b", "/abs"] {
+        assert!(
+            join_server_rel(fs.as_ref(), &root, bad, Some(&root)).is_err(),
+            "join_server_rel 必须拒绝 {bad:?}"
+        );
+    }
+}

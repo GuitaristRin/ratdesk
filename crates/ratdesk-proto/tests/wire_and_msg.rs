@@ -264,3 +264,86 @@ fn relay_line_reads_byte_by_byte() {
     assert_eq!(relay::read_line(&mut cur).unwrap(), "{\"ok\":true}");
     assert_eq!(cur.position(), 12);
 }
+
+#[test]
+fn proto_error_display_source_and_conversions() {
+    use std::error::Error;
+
+    let io_err: ProtoError = std::io::Error::other("disk").into();
+    assert!(io_err.to_string().contains("I/O 错误"));
+    assert!(io_err.source().is_some());
+
+    let closed: ProtoError = std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "eof").into();
+    assert!(matches!(closed, ProtoError::Closed));
+    assert!(closed.to_string().contains("关闭"));
+    assert!(closed.source().is_none());
+
+    let too_large = ProtoError::TooLarge { len: 100, max: 64 };
+    assert!(too_large.to_string().contains("100 > 64"));
+    assert!(too_large.source().is_none());
+
+    let json_err: ProtoError = serde_json::from_str::<serde_json::Value>("{")
+        .unwrap_err()
+        .into();
+    assert!(json_err.to_string().contains("JSON"));
+    assert!(json_err.source().is_some());
+
+    let malformed = ProtoError::Malformed("bad frame");
+    assert!(malformed.to_string().contains("bad frame"));
+    assert!(malformed.source().is_none());
+}
+
+#[test]
+fn caps_legacy_and_protocol_edge_rejections() {
+    let legacy = ratdesk_proto::msg::Caps::legacy();
+    assert_eq!(legacy.platform, "win");
+    assert!(
+        legacy.desktop
+            && legacy.screen
+            && legacy.exec
+            && legacy.clip
+            && legacy.clip_write
+            && legacy.msg
+    );
+    assert!(!legacy.read_only && !legacy.no_exec);
+
+    // wire::read_json: 空负载解码为 {}，非对象 JSON 报错。
+    let mut empty_frame = Vec::new();
+    wire::write_packet(&mut empty_frame, b"").unwrap();
+    assert!(
+        wire::read_json(&mut Cursor::new(&empty_frame))
+            .unwrap()
+            .is_empty()
+    );
+
+    let mut arr_frame = Vec::new();
+    wire::write_packet(&mut arr_frame, b"[1,2]").unwrap();
+    assert!(matches!(
+        wire::read_json(&mut Cursor::new(&arr_frame)),
+        Err(ProtoError::Malformed(_))
+    ));
+
+    // relay::read_line 非 UTF-8 / 超长行；write_line 超长行。
+    assert!(matches!(
+        relay::read_line(&mut Cursor::new(b"\xff\xfe\n")),
+        Err(ProtoError::Malformed(_))
+    ));
+    let long = vec![b'a'; relay::LINE_MAX + 2];
+    assert!(matches!(
+        relay::read_line(&mut Cursor::new(&long)),
+        Err(ProtoError::TooLarge { .. })
+    ));
+    let huge_reply = relay::Reply {
+        error: Some("x".repeat(relay::LINE_MAX)),
+        ..relay::Reply::default()
+    };
+    assert!(matches!(
+        relay::write_line(&mut Vec::new(), &huge_reply),
+        Err(ProtoError::TooLarge { .. })
+    ));
+
+    // hex::decode 奇数长度与非法字符。
+    assert_eq!(ratdesk_proto::hex::decode("abc"), None);
+    assert_eq!(ratdesk_proto::hex::decode("zz"), None);
+    assert_eq!(ratdesk_proto::hex::decode("0aFF"), Some(vec![0x0a, 0xff]));
+}

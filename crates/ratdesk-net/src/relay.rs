@@ -251,17 +251,20 @@ fn pump(mut from: TcpStream, mut to: TcpStream) {
 fn reap_sessions(sessions: Arc<Mutex<HashMap<String, Session>>>) {
     loop {
         thread::sleep(Duration::from_secs(5));
-        let now = Instant::now();
-        let mut sessions = lock(&sessions);
-        let expired: Vec<String> = sessions
-            .iter()
-            .filter(|(_, session)| session.deadline < now)
-            .map(|(key, _)| key.clone())
-            .collect();
-        for key in expired {
-            if let Some(session) = sessions.remove(&key) {
-                let _ = session.client.shutdown(Shutdown::Both);
-            }
+        reap_expired_sessions(&sessions, Instant::now());
+    }
+}
+
+fn reap_expired_sessions(sessions: &Mutex<HashMap<String, Session>>, now: Instant) {
+    let mut sessions = lock(sessions);
+    let expired: Vec<String> = sessions
+        .iter()
+        .filter(|(_, session)| session.deadline < now)
+        .map(|(key, _)| key.clone())
+        .collect();
+    for key in expired {
+        if let Some(session) = sessions.remove(&key) {
+            let _ = session.client.shutdown(Shutdown::Both);
         }
     }
 }
@@ -664,5 +667,406 @@ mod tests {
             !lock(&targets).contains_key("AB12CD"),
             "通知目标失败后应立即移出失联 target，避免阻塞重连"
         );
+    }
+
+    fn tcp_pair() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let a = TcpStream::connect(addr).unwrap();
+        let (b, _) = listener.accept().unwrap();
+        a.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        a.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        b.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        b.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        (a, b)
+    }
+
+    #[test]
+    fn handle_relay_covers_ping_auth_errors_and_duplicate_target() {
+        let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+        let pw = Some("secret-rpw".to_owned());
+
+        // 1. 非法 JSON 报错退出。
+        let (mut cli, srv) = tcp_pair();
+        cli.write_all(b"not-json\n").unwrap();
+        let err =
+            handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        // 2. 认证失败返回 relay auth failed。
+        let (mut cli, srv) = tcp_pair();
+        write_line(
+            &mut cli,
+            &Hello {
+                role: Role::Ping,
+                id: "AB12CD".into(),
+                session: String::new(),
+                auth: "bad-hmac".into(),
+            },
+        )
+        .unwrap();
+        handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap();
+        let reply: Reply = serde_json::from_str(&read_line(&mut cli).unwrap()).unwrap();
+        assert_eq!(reply.ok, Some(false));
+        assert_eq!(reply.error.as_deref(), Some("relay auth failed"));
+
+        // 3. Ping 离线目标 -> online: false。
+        let (mut cli, srv) = tcp_pair();
+        write_line(
+            &mut cli,
+            &Hello {
+                role: Role::Ping,
+                id: "AB12CD".into(),
+                session: String::new(),
+                auth: auth::relay_auth(pw.as_deref(), "ping", "", "AB12CD"),
+            },
+        )
+        .unwrap();
+        handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap();
+        let reply: Reply = serde_json::from_str(&read_line(&mut cli).unwrap()).unwrap();
+        assert_eq!(reply.ok, Some(true));
+        assert_eq!(reply.online, Some(false));
+
+        // 4. Target 空 id -> missing id。
+        let (mut cli, srv) = tcp_pair();
+        write_line(
+            &mut cli,
+            &Hello {
+                role: Role::Target,
+                id: String::new(),
+                session: String::new(),
+                auth: auth::relay_auth(pw.as_deref(), "target", "", ""),
+            },
+        )
+        .unwrap();
+        handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap();
+        let reply: Reply = serde_json::from_str(&read_line(&mut cli).unwrap()).unwrap();
+        assert_eq!(reply.ok, Some(false));
+        assert_eq!(reply.error.as_deref(), Some("missing id"));
+
+        // 5. Client 目标离线 -> target offline。
+        let (mut cli, srv) = tcp_pair();
+        write_line(
+            &mut cli,
+            &Hello {
+                role: Role::Client,
+                id: "AB12CD".into(),
+                session: "s1".into(),
+                auth: auth::relay_auth(pw.as_deref(), "client", "s1", "AB12CD"),
+            },
+        )
+        .unwrap();
+        handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap();
+        let reply: Reply = serde_json::from_str(&read_line(&mut cli).unwrap()).unwrap();
+        assert_eq!(reply.ok, Some(false));
+        assert_eq!(reply.error.as_deref(), Some("target offline"));
+
+        // 6. Dial 未知 session -> 直接断开并返回 Ok(())。
+        let (mut cli, srv) = tcp_pair();
+        write_line(
+            &mut cli,
+            &Hello {
+                role: Role::Dial,
+                id: String::new(),
+                session: "no-such-session".into(),
+                auth: auth::relay_auth(pw.as_deref(), "dial", "no-such-session", ""),
+            },
+        )
+        .unwrap();
+        handle_relay(srv, Arc::clone(&targets), Arc::clone(&sessions), pw.clone()).unwrap();
+        let mut buf = [0u8; 8];
+        assert_eq!(cli.read(&mut buf).unwrap(), 0);
+
+        // 7. 正常注册 Target -> 重复注册被拒 -> Ping 在线为 true -> Target 断开后自动摘除。
+        let (mut target_cli, target_srv) = tcp_pair();
+        write_line(
+            &mut target_cli,
+            &Hello {
+                role: Role::Target,
+                id: "AB12CD".into(),
+                session: String::new(),
+                auth: auth::relay_auth(pw.as_deref(), "target", "", "AB12CD"),
+            },
+        )
+        .unwrap();
+        let (target_done_tx, target_done_rx) = mpsc::channel();
+        let t_targets = Arc::clone(&targets);
+        let t_sessions = Arc::clone(&sessions);
+        let t_pw = pw.clone();
+        let target_thread = thread::spawn(move || {
+            let res = handle_relay(target_srv, t_targets, t_sessions, t_pw);
+            let _ = target_done_tx.send(res);
+        });
+
+        // 轮询有界等待 target 登记（通过 ping 观察外部边界，避免 sleep）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let (mut p_cli, p_srv) = tcp_pair();
+            write_line(
+                &mut p_cli,
+                &Hello {
+                    role: Role::Ping,
+                    id: "AB12CD".into(),
+                    session: String::new(),
+                    auth: auth::relay_auth(pw.as_deref(), "ping", "", "AB12CD"),
+                },
+            )
+            .unwrap();
+            handle_relay(
+                p_srv,
+                Arc::clone(&targets),
+                Arc::clone(&sessions),
+                pw.clone(),
+            )
+            .unwrap();
+            let reply: Reply = serde_json::from_str(&read_line(&mut p_cli).unwrap()).unwrap();
+            if reply.online == Some(true) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "target 未在截止时间内上线");
+            thread::yield_now();
+        }
+
+        // 重复注册同一 ID 必须被拒。
+        let (mut dup_cli, dup_srv) = tcp_pair();
+        write_line(
+            &mut dup_cli,
+            &Hello {
+                role: Role::Target,
+                id: "AB12CD".into(),
+                session: String::new(),
+                auth: auth::relay_auth(pw.as_deref(), "target", "", "AB12CD"),
+            },
+        )
+        .unwrap();
+        handle_relay(
+            dup_srv,
+            Arc::clone(&targets),
+            Arc::clone(&sessions),
+            pw.clone(),
+        )
+        .unwrap();
+        let reply: Reply = serde_json::from_str(&read_line(&mut dup_cli).unwrap()).unwrap();
+        assert_eq!(reply.ok, Some(false));
+        assert_eq!(reply.error.as_deref(), Some("id already online"));
+
+        // Target 发任意心跳字节后关闭连接，target_register 退出并清理注册表。
+        target_cli.write_all(b"keepalive").unwrap();
+        drop(target_cli);
+        target_done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("target_register 应在断连后退出")
+            .unwrap();
+        target_thread.join().unwrap();
+        assert!(!lock(&targets).contains_key("AB12CD"));
+    }
+
+    #[test]
+    fn reap_expired_sessions_closes_and_removes_only_expired() {
+        let (mut expired_peer, expired_srv) = tcp_pair();
+        let (_fresh_peer, fresh_srv) = tcp_pair();
+        let now = Instant::now();
+        let sessions: Mutex<HashMap<String, Session>> = Mutex::new(HashMap::new());
+        {
+            let mut map = lock(&sessions);
+            map.insert(
+                "old".into(),
+                Session {
+                    client: expired_srv,
+                    deadline: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+                },
+            );
+            map.insert(
+                "fresh".into(),
+                Session {
+                    client: fresh_srv,
+                    deadline: now + Duration::from_secs(60),
+                },
+            );
+        }
+
+        reap_expired_sessions(&sessions, now);
+        {
+            let map = lock(&sessions);
+            assert!(!map.contains_key("old"));
+            assert!(map.contains_key("fresh"));
+        }
+        // 已过期的对端已被 shutdown，读到 EOF。
+        let mut buf = [0u8; 8];
+        assert_eq!(expired_peer.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn relay_end_to_end_target_dial_bridge_and_relay_dialer() {
+        use ratdesk_core::client::Dialer;
+        use ratdesk_proto::wire;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let temp_dir = std::env::temp_dir().join(format!(
+            "ratdesk-relay-e2e-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&temp_dir).unwrap();
+        let known_hosts = temp_dir.join("known_hosts.json");
+
+        // 启动有界测试中继：恰好接受 4 条连接（target、ping、client、dial）后自然退出。
+        let relay_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay_port = relay_listener.local_addr().unwrap().port();
+        let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+        let sessions: Arc<Mutex<HashMap<String, Session>>> = Arc::new(Mutex::new(HashMap::new()));
+        let relay_pw = Some("rpw-e2e".to_owned());
+
+        let (relay_done_tx, relay_done_rx) = mpsc::channel();
+        let relay_targets = Arc::clone(&targets);
+        let relay_sessions = Arc::clone(&sessions);
+        let relay_pw_srv = relay_pw.clone();
+        let relay_thread = thread::spawn(move || {
+            let mut workers = Vec::new();
+            for _ in 0..4 {
+                let (sock, _) = relay_listener.accept().unwrap();
+                let t = Arc::clone(&relay_targets);
+                let s = Arc::clone(&relay_sessions);
+                let p = relay_pw_srv.clone();
+                let (w_tx, w_rx) = mpsc::channel();
+                let handle = thread::spawn(move || {
+                    let _ = handle_relay(sock, t, s, p);
+                    let _ = w_tx.send(());
+                });
+                workers.push((w_rx, handle));
+            }
+            for (w_rx, handle) in workers {
+                w_rx.recv_timeout(Duration::from_secs(10))
+                    .expect("中继连接工作线程应在截止时间内退出");
+                handle.join().unwrap();
+            }
+            let _ = relay_done_tx.send(());
+        });
+
+        let (ctx, tls) = dummy_ctx_and_tls();
+        let (target_done_tx, target_done_rx) = mpsc::channel();
+        let target_ctx = Arc::clone(&ctx);
+        let target_tls = Arc::clone(&tls);
+        let target_thread = thread::spawn(move || {
+            let res = register_once(
+                &target_ctx,
+                "127.0.0.1",
+                relay_port,
+                Some("rpw-e2e"),
+                "AB12CD",
+                &target_tls,
+            );
+            let _ = target_done_tx.send(res);
+        });
+
+        // 通过 ping 确认目标已在中继上线（同时消耗第 2 条连接）。
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !lock(&targets).contains_key("AB12CD") {
+            assert!(Instant::now() < deadline, "target 未在截止时间内注册");
+            thread::yield_now();
+        }
+        {
+            let mut ping = TcpStream::connect(("127.0.0.1", relay_port)).unwrap();
+            ping.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            write_line(
+                &mut ping,
+                &Hello {
+                    role: Role::Ping,
+                    id: "AB12CD".into(),
+                    session: String::new(),
+                    auth: auth::relay_auth(relay_pw.as_deref(), "ping", "", "AB12CD"),
+                },
+            )
+            .unwrap();
+            let reply: Reply = serde_json::from_str(&read_line(&mut ping).unwrap()).unwrap();
+            assert_eq!(reply.online, Some(true));
+        }
+
+        // 用真实 RelayDialer 拨号（消耗第 3 条 client 与第 4 条 dial 连接，跑通 dial_back + bridge + pump + TLS）。
+        let dialer = crate::dial::RelayDialer {
+            relay_host: "127.0.0.1".into(),
+            relay_port,
+            relay_password: Some("rpw-e2e".into()),
+            ident: "AB12CD".into(),
+            known_hosts: known_hosts.clone(),
+            trust_new: true,
+            fingerprint: Arc::default(),
+        };
+        let mut conn = dialer.dial().expect("经中继建立 TLS 连接应成功");
+        assert!(dialer.fingerprint().is_some());
+        conn.set_timeout(Some(Duration::from_secs(5))).unwrap();
+        // 发送 auth1（非预期密码也无需完成全部 PBKDF2，发送版本过低立即收到服务端回包，验证双向 TLS 泵通畅）。
+        wire::write_json(
+            &mut *conn,
+            &serde_json::json!({"op": "auth1", "nc": "00", "ver": 1}),
+        )
+        .unwrap();
+        conn.flush().unwrap();
+        let resp = wire::read_json(&mut *conn).unwrap();
+        assert_eq!(resp.get("ok").and_then(|v| v.as_bool()), Some(false));
+        drop(conn);
+
+        // 关闭中继里保存的目标长连接，促使 register_once 干净退出。
+        if let Some(target_sock) = lock(&targets).get("AB12CD").cloned() {
+            let _ = lock(&target_sock).shutdown(Shutdown::Both);
+        }
+        let _ = target_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("register_once 应在目标连接关闭后退出");
+        target_thread.join().unwrap();
+        relay_done_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("测试中继应在 4 条连接完成后退出");
+        relay_thread.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn relay_dialer_surfaces_rejection_and_target_loop_exits_on_bad_addr() {
+        use ratdesk_core::client::Dialer;
+
+        // target_loop 对格式非法的地址立即返回，不进入无限重试循环。
+        let (ctx, tls) = dummy_ctx_and_tls();
+        target_loop(ctx, String::new(), "AB12CD".into(), tls);
+
+        // 中继拒绝客户端密码时，RelayDialer::dial 返回带原因的错误。
+        let lsn = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = lsn.local_addr().unwrap().port();
+        let (srv_tx, srv_rx) = mpsc::channel();
+        let srv = thread::spawn(move || {
+            let (sock, _) = lsn.accept().unwrap();
+            let targets: TargetMap = Arc::new(Mutex::new(HashMap::new()));
+            let sessions: Arc<Mutex<HashMap<String, Session>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let _ = handle_relay(sock, targets, sessions, Some("right-pw".into()));
+            let _ = srv_tx.send(());
+        });
+
+        let dialer = crate::dial::RelayDialer {
+            relay_host: "127.0.0.1".into(),
+            relay_port: port,
+            relay_password: Some("wrong-pw".into()),
+            ident: "AB12CD".into(),
+            known_hosts: PathBuf::from("unused.json"),
+            trust_new: false,
+            fingerprint: Arc::default(),
+        };
+        let err = dialer.dial().err().expect("密码错误时拨号应失败");
+        srv_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("测试中继线程应退出");
+        srv.join().unwrap();
+        assert!(err.to_string().contains("relay auth failed"), "{err}");
+    }
+
+    #[test]
+    fn relay_server_rejects_busy_port() {
+        let busy = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = busy.local_addr().unwrap();
+        let err = relay_server(addr, None).unwrap_err();
+        assert!(err.to_string().contains("无法监听"), "{err}");
     }
 }
