@@ -14,8 +14,8 @@ RatDesk 同时包含单文件纯 Python 端（`pc/ratdesk.py`）和纯 Kotlin �
 
 本仓库采用「**Skill 原版落盘 + 治理层项目定制**」的两层分离结构：
 
-1. **按技术栈精选 7 个 Skill 落盘至 `.agents/skills/`**：引入 `agent-notes`、`bug-record`、`code-review`、`git-workflow`、`project-docs`、`release-notes`、`stable-tests`，不引入与本仓无关的 `database-standards`（本仓无数据库）和云端 `ops-runbook` 模板。
-2. **`.agents/skills/` 保持原版只读边界**：7 个 Skill 目录及其内置校验脚本（含 `verify-test-stability.mjs`）均保持与上游规范库原版逐字节一致，不针对 RatDesk 做局部魔改。日后规范库升级时，用初始化脚本的单向覆盖同步命令只刷新 `.agents/skills/`，不会触碰任何 RatDesk 定制文件：
+1. **按技术栈精选 7 个上游 Skill 落盘至 `.agents/skills/`**：引入 `agent-notes`、`bug-record`、`code-review`、`git-workflow`、`project-docs`、`release-notes`、`stable-tests`，不引入与本仓无关的 `database-standards`（本仓无数据库）和云端 `ops-runbook` 模板。RatDesk 后续按需自建的项目专属 Skill（如 `.agents/skills/test-coverage/`）独立归本仓维护，不在上游同步列表中。
+2. **上游 7 个 Skill 保持原版只读边界**：上述 7 个 Skill 目录及其内置校验脚本（含 `verify-test-stability.mjs`）均保持与上游规范库原版逐字节一致，不针对 RatDesk 做局部魔改。日后规范库升级时，用初始化脚本的单向覆盖同步命令只刷新这 7 个上游目录，不会触碰任何 RatDesk 定制文件或项目专属 Skill：
 
    ```powershell
    node <myskills-repo>/scripts/init-project.mjs `
@@ -40,7 +40,7 @@ RatDesk 同时包含单文件纯 Python 端（`pc/ratdesk.py`）和纯 Kotlin �
 
 ### 不要这样做
 
-- 不要直接编辑 `.agents/skills/` 下的 `SKILL.md` 或 `.mjs` 脚本来塞入 RatDesk 专属规则；下次同步时这些改动会被 `--force` 静默覆盖。
+- 不要直接编辑 `.agents/skills/` 下上述 7 个上游 Skill 的 `SKILL.md` 或 `.mjs` 脚本来塞入 RatDesk 专属规则；下次同步时这些改动会被 `--force` 静默覆盖（项目专属规则可写在 `AGENTS.md`、`.agents/notes/` 或独立命名的项目专属 Skill 中）。
 - 不要在未开启 GitHub Pages（GitHub Actions 模式）前取消 `.github/workflows/deploy-agent-notes-board.yml` 中 `push` 触发块的注释，否则每次更新笔记并推到 `main` 都会触发红色失败记录。
 
 ## 考虑过的备选方案

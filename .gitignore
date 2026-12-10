@@ -37,3 +37,9 @@ android/.kotlin/
 *.pfx
 *.p12
 *.log
+
+# 测试覆盖率产物
+.coverage
+.coverage.*
+coverage*.xml
+htmlcov/

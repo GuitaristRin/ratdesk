@@ -1,0 +1,27 @@
+[run]
+branch = False
+source = pc
+omit =
+    pc/tests/*
+parallel = True
+concurrency = thread
+patch = subprocess
+
+[paths]
+source =
+    pc/
+    */pc/
+    *\pc\
+
+[report]
+show_missing = True
+precision = 2
+fail_under = 85
+exclude_also =
+    pragma: no cover
+    if __name__ == .__main__.:
+    raise NotImplementedError
+    except KeyboardInterrupt:
+
+[xml]
+output = coverage-pc.xml

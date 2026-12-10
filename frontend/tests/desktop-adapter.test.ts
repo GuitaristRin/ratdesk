@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { createDesktopAdapter, type HostBridge, type HostbookSnapshot } from '../src/desktopAdapter.ts'
+import { createAppAdapter, createDesktopAdapter, SessionFailure, type HostBridge, type HostbookSnapshot } from '../src/desktopAdapter.ts'
 import type { Device, DeviceDraft } from '../src/types.ts'
 const original: Device = { id: 'Local PC', name: 'Local PC', mode: 'direct', platform: 'windows',
   host: '192.0.2.5', port: 47777, relay: '', ident: '', online: null }
@@ -65,4 +65,96 @@ test('desktop shares through narrowly scoped start/status/stop IPC with independ
   assert.equal((await adapter.startShare(47777)).password, 'TEST_FIXTURE_ONLY')
   assert.equal((await adapter.stopShare()).password, undefined)
   assert.deepEqual(calls, [{ op: 'status' }, { op: 'start', port: 47777 }, { op: 'start', port: 47777 }, { op: 'stop' }])
+})
+
+test('desktop adapter handles session lifecycle, probe online map, and disconnect failures', async () => {
+  let failSession = false
+  let failDisconnect = false
+  let sessionState = { activeId: null as string | null, caps: {} as Record<string, boolean> }
+  const adapter = createDesktopAdapter({
+    async request(req) {
+      if (req.op === 'update') {
+        const updated: Device = { ...original, ...req.draft, id: req.id, online: null }
+        return { ok: true, snapshot: { devices: [updated], nativeBusy: false, revision: 'rev-2', changedId: req.id, version: '1.18' } }
+      }
+      return { ok: true, snapshot: { devices: [original], nativeBusy: false, revision: 'rev-1', changedId: null, version: '1.18' } }
+    },
+    async session(req) {
+      if (failSession) throw new Error('ipc crashed')
+      if (req.op === 'status') return { ok: true, state: sessionState }
+      if (req.op === 'probe') return { ok: true, online: { [original.id]: false } }
+      if (req.op === 'connect') {
+        if (req.password === 'bad') return { ok: false, error: 'auth_failed' }
+        sessionState = { activeId: req.id, caps: { exec: true } }
+        return { ok: true, state: sessionState }
+      }
+      if (req.op === 'disconnect') {
+        if (failDisconnect) return { ok: false, error: 'not_connected' }
+        sessionState = { activeId: null, caps: {} }
+        return { ok: true, state: sessionState }
+      }
+      return { ok: false, error: 'connection_lost' }
+    },
+  })
+
+  assert.equal(adapter.sessionAvailable, true)
+  const probed = await adapter.remote({ op: 'probe', ids: [original.id] })
+  assert.equal(probed.ok, true)
+  assert.equal((await adapter.snapshot()).devices[0].online, false)
+
+  await assert.rejects(() => Promise.resolve(adapter.connect(original.id, { password: 'bad' })), (err: unknown) => {
+    assert.ok(err instanceof SessionFailure)
+    assert.equal(err.reply.error, 'auth_failed')
+    return true
+  })
+
+  await adapter.connect(original.id, { password: 'ok', remember: true })
+  const connected = await adapter.snapshot()
+  assert.equal(connected.activeId, original.id)
+  assert.equal(connected.devices[0].online, true)
+
+  const edited = await adapter.update(original.id, { ...original, name: 'Renamed PC', online: false })
+  assert.equal(edited.name, 'Renamed PC')
+
+  failDisconnect = true
+  await assert.rejects(() => Promise.resolve(adapter.disconnect()), SessionFailure)
+  failDisconnect = false
+  await adapter.connect(original.id, { password: 'ok' })
+  await adapter.disconnect()
+  assert.equal((await adapter.snapshot()).activeId, null)
+
+  failSession = true
+  const crashed = await adapter.remote({ op: 'status' })
+  assert.equal(crashed.ok, false)
+  assert.equal(crashed.error, 'connection_lost')
+  failSession = false
+  assert.equal(new SessionFailure({ ok: false }).message, 'remote_error')
+})
+
+test('desktop adapter wraps bridge transport errors and createAppAdapter falls back to mock', async () => {
+  const noSession = createDesktopAdapter({
+    async request() { throw new Error('disk offline') },
+    async share() { throw new Error('port failed') },
+  })
+  assert.equal((await noSession.remote({ op: 'status' })).error, 'unsupported')
+  await assert.rejects(() => Promise.resolve(noSession.disconnect()), { code: 'unsupported' })
+  await assert.rejects(() => Promise.resolve(noSession.snapshot()), { code: 'storage' })
+  await assert.rejects(() => Promise.resolve(noSession.add({ ...original, online: null })), { code: 'storage' })
+  await assert.rejects(() => Promise.resolve(noSession.shareStatus()), { code: 'share_start' })
+
+  const errorAdapter = createDesktopAdapter({
+    async request(req) {
+      if (req.op === 'add') return { ok: true, snapshot: { devices: [], nativeBusy: false, revision: '2', changedId: 'missing-id', version: '1.18' } }
+      if (req.op === 'remove') return { ok: false, error: 'conflict' }
+      return { ok: true, snapshot: { devices: [original], nativeBusy: false, revision: '1', changedId: null, version: '1.18' } }
+    },
+    async share() { return { ok: false, error: 'share_busy' } },
+  })
+  await errorAdapter.snapshot()
+  await assert.rejects(() => Promise.resolve(errorAdapter.add({ ...original, online: null })), { code: 'missing' })
+  await assert.rejects(() => Promise.resolve(errorAdapter.remove(original.id)), { code: 'conflict' })
+  await assert.rejects(() => Promise.resolve(errorAdapter.stopShare()), { code: 'share_busy' })
+
+  const fallback = createAppAdapter()
+  assert.equal(fallback.kind, 'mock')
 })
