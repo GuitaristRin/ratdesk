@@ -178,41 +178,70 @@ fn canonicalize_lenient(fs: &dyn Fs, path: &Path) -> io::Result<PathBuf> {
 
 /// 跟随链接的最大层数，防止悬空链接互相指向时无限递归。
 const MAX_LINK_DEPTH: usize = 32;
+/// 单条路径允许的最大组件数（含盘符、根目录）。控制消息可以带上百万个 `a/`，
+/// 按组件逐级 `canonicalize` 会把连接线程占死；超过就直接拒绝。
+/// Note: 为什么必须是显式栈、而且组件上限不能代替显式栈，见
+/// .agents/notes/implemented/bug-fix/2026-12-04-rust-connection-threads-never-die.md
+const MAX_PATH_COMPONENTS: usize = 1024;
 
 fn resolve_lenient(fs: &dyn Fs, path: &Path, depth: usize) -> io::Result<PathBuf> {
+    if path.components().count() > MAX_PATH_COMPONENTS {
+        return Err(io::Error::other("路径组件过多"));
+    }
     if let Ok(canonical) = fs.canonicalize(path) {
         return Ok(canonical);
     }
-    let Some(parent) = path.parent() else {
-        return fs.canonicalize(path);
+
+    // 从叶子往已存在的祖先收集尚未解析的各级路径，再从祖先往叶子套用原来的
+    // 「拼上最后一段、是链接就跟过去」规则。父路径放在堆上的 Vec 里，不放在调用栈上：
+    // 缺失的级数由控制端决定，递归会把整个进程打掉。链接跟随仍受 [`MAX_LINK_DEPTH`] 限制。
+    let mut pending = Vec::new();
+    let mut cursor = path.to_path_buf();
+    let mut resolved = loop {
+        let Some(parent) = cursor.parent().map(Path::to_path_buf) else {
+            return fs.canonicalize(&cursor);
+        };
+        if parent == cursor {
+            return fs.canonicalize(&cursor);
+        }
+        pending.push(cursor);
+        if pending.len() > MAX_PATH_COMPONENTS {
+            return Err(io::Error::other("路径组件过多"));
+        }
+        cursor = parent;
+        if let Ok(canonical) = fs.canonicalize(&cursor) {
+            break canonical;
+        }
     };
-    if parent == path {
-        return fs.canonicalize(path);
+
+    while let Some(path) = pending.pop() {
+        let Some(name) = path.file_name() else {
+            continue;
+        };
+        let candidate = resolved.join(name);
+        let Ok(target) = fs.read_link(&candidate) else {
+            // 最后一段只是还不存在：用父目录的真实位置拼出来就够了。
+            resolved = candidate;
+            continue;
+        };
+        if depth >= MAX_LINK_DEPTH {
+            return Err(io::Error::other("符号链接层数过多"));
+        }
+        let target = if target.is_absolute() {
+            target
+        } else {
+            resolved.join(target)
+        };
+        // 目标存在时优先交由文件系统解析（保留中间链接的真实语义）；不存在时再做词法消解，
+        // 否则 `nonexistent/../../outside` 里的 `..` 会因 `file_name()` 为 None 被静默丢弃。
+        if let Ok(canonical) = fs.canonicalize(&target) {
+            resolved = canonical;
+            continue;
+        }
+        let target = dots_resolved(target);
+        resolved = resolve_lenient(fs, &target, depth + 1)?;
     }
-    let canonical_parent = resolve_lenient(fs, parent, depth)?;
-    let Some(name) = path.file_name() else {
-        return Ok(canonical_parent);
-    };
-    let candidate = canonical_parent.join(name);
-    let Ok(target) = fs.read_link(&candidate) else {
-        // 最后一段只是还不存在：用父目录的真实位置拼出来就够了。
-        return Ok(candidate);
-    };
-    if depth >= MAX_LINK_DEPTH {
-        return Err(io::Error::other("符号链接层数过多"));
-    }
-    let target = if target.is_absolute() {
-        target
-    } else {
-        canonical_parent.join(target)
-    };
-    // 目标存在时优先交由文件系统解析（保留中间链接的真实语义）；不存在时再做词法消解，
-    // 否则 `nonexistent/../../outside` 里的 `..` 会因 `file_name()` 为 None 被静默丢弃。
-    if let Ok(canonical) = fs.canonicalize(&target) {
-        return Ok(canonical);
-    }
-    let target = dots_resolved(target);
-    resolve_lenient(fs, &target, depth + 1)
+    Ok(resolved)
 }
 
 fn is_within(root: &Path, candidate: &Path) -> bool {
@@ -240,6 +269,78 @@ fn is_within(root: &Path, candidate: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::fs::{Fs, Meta, ReadSeek, WriteSeek};
+    use std::sync::mpsc;
+    use std::thread;
+    use std::time::Duration;
+
+    /// 只有根目录「存在」的文件系统：用来把解析停在 root，而不去碰真实磁盘。
+    struct RootOnlyFs {
+        root: PathBuf,
+    }
+
+    fn unsupported() -> io::Error {
+        io::Error::new(io::ErrorKind::Unsupported, "路径解析测试不会读写文件")
+    }
+
+    impl Fs for RootOnlyFs {
+        fn metadata(&self, _p: &Path) -> io::Result<Meta> {
+            Err(unsupported())
+        }
+        fn symlink_metadata(&self, _p: &Path) -> io::Result<Meta> {
+            Err(unsupported())
+        }
+        fn read_dir(&self, _p: &Path) -> io::Result<Vec<(String, Meta)>> {
+            Err(unsupported())
+        }
+        fn create_dir_all(&self, _p: &Path) -> io::Result<()> {
+            Err(unsupported())
+        }
+        fn remove_all(&self, _p: &Path) -> io::Result<()> {
+            Err(unsupported())
+        }
+        fn canonicalize(&self, p: &Path) -> io::Result<PathBuf> {
+            if p == self.root {
+                Ok(self.root.clone())
+            } else {
+                Err(io::Error::new(io::ErrorKind::NotFound, "不存在"))
+            }
+        }
+        fn read_link(&self, _p: &Path) -> io::Result<PathBuf> {
+            Err(io::Error::new(io::ErrorKind::NotFound, "不是链接"))
+        }
+        fn open_read(&self, _p: &Path) -> io::Result<Box<dyn ReadSeek>> {
+            Err(unsupported())
+        }
+        fn open_rw(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(unsupported())
+        }
+        fn create_truncate(&self, _p: &Path) -> io::Result<Box<dyn WriteSeek>> {
+            Err(unsupported())
+        }
+        fn read_to_string(&self, _p: &Path) -> io::Result<String> {
+            Err(unsupported())
+        }
+        fn write_string(&self, _p: &Path, _s: &str) -> io::Result<()> {
+            Err(unsupported())
+        }
+    }
+
+    fn jail_root() -> PathBuf {
+        if cfg!(windows) {
+            PathBuf::from(r"C:\jail")
+        } else {
+            PathBuf::from("/jail")
+        }
+    }
+
+    fn nested(root: &Path, depth: usize) -> PathBuf {
+        let mut path = root.to_path_buf();
+        for _ in 0..depth {
+            path.push("a");
+        }
+        path
+    }
 
     #[test]
     fn dots_are_resolved_on_every_platform() {
@@ -278,5 +379,58 @@ mod tests {
             Path::new(r"\\?\C:\FreshRoot"),
             Path::new(r"\\?\C:\FreshRoot2")
         ));
+    }
+
+    #[test]
+    fn resolve_survives_deep_missing_paths_on_a_small_stack() {
+        // 按父路径递归时，大约 160 层就会撑满 128 KiB 栈并中止进程。
+        // 512 层高于这个溢出点、又低于组件上限，用来证明活下来是因为显式栈。
+        // 超过上限的路径必须返回错误，而不是继续对每一级调用 canonicalize。
+        const STACK: usize = 128 * 1024;
+        const WITHIN_CAP: usize = 512;
+        let root = jail_root();
+        let over_cap = MAX_PATH_COMPONENTS + 1;
+        assert!(
+            WITHIN_CAP > 200 && WITHIN_CAP < MAX_PATH_COMPONENTS && over_cap > 1000,
+            "回归深度必须高于旧递归的溢出点，炸弹路径必须超过组件上限"
+        );
+
+        let fs = RootOnlyFs { root: root.clone() };
+        let session = Session::new(Some(root.clone()), root.clone());
+        let within = nested(&root, WITHIN_CAP);
+        let bomb = nested(&root, over_cap);
+        let within_text = within.to_string_lossy().into_owned();
+        let bomb_text = bomb.to_string_lossy().into_owned();
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                let shallow = session.resolve(&fs, &within_text);
+                let deep = session.resolve(&fs, &bomb_text);
+                let _ = done_tx.send((shallow, deep.map(|path| path.display().to_string())));
+            })
+            .unwrap();
+
+        let (shallow, deep) = match done_rx.recv_timeout(Duration::from_secs(30)) {
+            Ok(report) => {
+                worker.join().unwrap();
+                report
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                panic!("解析没有在截止时间内结束")
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                worker.join().unwrap();
+                panic!("解析线程没有报告结果就结束了")
+            }
+        };
+
+        let shallow = shallow.expect("组件数在上限内的缺失路径应当解析成功");
+        assert_eq!(shallow, within);
+        let deep = deep.expect_err("超过组件上限的路径应当被拒绝");
+        assert!(
+            deep.to_string().contains("路径组件过多"),
+            "应当拒绝超长路径，实际是 {deep}"
+        );
     }
 }
