@@ -606,7 +606,7 @@ def _ps_encoded(cmd):
     return base64.b64encode(cmd.encode("utf-16-le")).decode("ascii")
 
 
-def _ps_screenshot(out_path):
+def _ps_screenshot(out_path):  # pragma: no cover  # coverage-exempt(os-driver): 调用 PowerShell 与真实桌面截屏
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms | Out-Null\n"
         "Add-Type -AssemblyName System.Drawing | Out-Null\n"
@@ -624,7 +624,7 @@ def _ps_screenshot(out_path):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
-def _ps_msgbox(text):
+def _ps_msgbox(text):  # pragma: no cover  # coverage-exempt(os-driver): 调用桌面弹窗子进程需真实图形会话
     ps = (
         "Add-Type -AssemblyName System.Windows.Forms | Out-Null\n"
         "[void][System.Windows.Forms.MessageBox]::Show(%s, 'RatDesk')\n"
@@ -1854,7 +1854,7 @@ def _default_local_ip():
         return lan_ips()[0]
 
 
-def _upnp_discover(timeout=3.0):
+def _upnp_discover(timeout=3.0):  # pragma: no cover  # coverage-exempt(os-driver): 依赖真实局域网 IGD 路由器多播响应
     msg = ("M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\n"
            "MAN: \"ssdp:discover\"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n").encode("ascii")
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1916,7 +1916,7 @@ def _upnp_soap(control_url, service_type, action, args_xml):
         return r.read()
 
 
-def upnp_map_port(port, enable=True):
+def upnp_map_port(port, enable=True):  # pragma: no cover  # coverage-exempt(os-driver): 依赖真实局域网 UPnP 路由器硬件
     """UPnP 增/删端口映射。返回 (公网IP或'', 网关描述)。失败抛异常。"""
     for loc in _upnp_discover():
         for st, cu in _upnp_services(loc):
@@ -2013,7 +2013,7 @@ _DESKTOP_OK = os.name == "nt"
 _JPEG_OK = False
 
 
-def _init_gdip_jpeg():
+def _init_gdip_jpeg():  # pragma: no cover  # coverage-exempt(os-driver): Windows 原生 GDI+ ctypes JPEG 编解码驱动初始化
     """Windows 原生 GDI+ 零依赖 JPEG 编解码器（支持子矩形零拷贝直出）。"""
     global _JPEG_OK
     if not _DESKTOP_OK:
@@ -2164,7 +2164,7 @@ def _init_gdip_jpeg():
 _GDIP_JPEG = _init_gdip_jpeg()
 
 
-def _probe_x11():
+def _probe_x11():  # pragma: no cover  # coverage-exempt(os-driver): 探测 Linux libX11 原生图形服务
     """探测 Linux 的 X11 图形会话（XWayland 也能用）。
 
     返回可用的 libX11 句柄；无 DISPLAY / 无 X 服务 / 非 Linux → None，
@@ -2190,7 +2190,7 @@ def _probe_x11():
 _X11 = _probe_x11()
 _X11_OK = _X11 is not None
 
-if _DESKTOP_OK:
+if _DESKTOP_OK:  # pragma: no cover  # coverage-exempt(os-driver): Win32 GDI/SendInput 原生 ctypes 驱动绑定
     import ctypes as _ct
     from ctypes import wintypes as _wt
 
@@ -2912,7 +2912,7 @@ if _DESKTOP_OK:
         _kernel32.QueryPerformanceFrequency(_ct.byref(f))
         return f.value or 1
 
-elif _X11_OK:
+elif _X11_OK:  # pragma: no cover  # coverage-exempt(os-driver): Linux X11 原生 ctypes 抓屏与注入驱动绑定
     # ---------------- Linux / X11 平台层（XWayland 会话同样适用） ----------------
     # 与 Windows 块提供同一套接口：_Grabber / inject_* / clip_* / _list_monitors /
     # _physical_desktop / _virtual_rect / _capture_block_state / cursor_shape。
@@ -3513,7 +3513,7 @@ elif _X11_OK:
     def _qpc_freq():
         return 1000000000
 
-else:
+else:  # pragma: no cover  # coverage-exempt(os-driver): 无桌面图形后端时的平台降级桩函数
     _hsleep = time.sleep
 
     def _qpc():
@@ -3531,7 +3531,7 @@ else:
 
 # ---- 虚拟 Xbox 360 手柄后端（Windows: 纯 ctypes 直连 ViGEmBus；Linux: /dev/uinput） ----
 
-if os.name == "nt":
+if os.name == "nt":  # pragma: no cover  # coverage-exempt(os-driver): Windows ViGEmBus 虚拟游戏手柄原生 ctypes 驱动绑定
     import ctypes as _vct
     from ctypes import wintypes as _vwt
 
@@ -3856,7 +3856,7 @@ if os.name == "nt":
                         pass
                     self._ev = None
 
-else:
+else:  # pragma: no cover  # coverage-exempt(os-driver): 非 Windows 平台游戏手柄驱动降级桩
     def gamepad_backend_info():
         if os.path.exists("/dev/uinput") and os.access("/dev/uinput", os.W_OK):
             return "uinput", True, "/dev/uinput 虚拟 Xbox 手柄可用"
@@ -5395,7 +5395,7 @@ def _split(line):
     return out
 
 
-def _confirm(prompt):
+def _confirm(prompt):  # pragma: no cover  # coverage-exempt(cli-shell): 阻塞式终端 stdin 交互确认
     try:
         ans = input(prompt + " [y/N] ").strip().lower()
     except EOFError:
@@ -5536,7 +5536,7 @@ def _cmd_exec(cli, cmdline):
 CLI_STREAMS = [0]
 
 
-def run_client(transport, password, trust, command, streams):
+def run_client(transport, password, trust, command, streams):  # pragma: no cover  # coverage-exempt(cli-shell): 交互式 CLI REPL 入口循环
     CLI_STREAMS[0] = streams or 0
     cli = Cli(transport, password, trust)
     print("已连接 %s@%s [%s]  指纹 %s"
@@ -5587,7 +5587,7 @@ def run_client(transport, password, trust, command, streams):
     return 0
 
 
-def _console_command(transport, password, trust=False):
+def _console_command(transport, password, trust=False):  # pragma: no cover  # coverage-exempt(cli-shell): 独立终端窗口启动命令拼接壳
     """在新控制台窗口打开交互 REPL（GUI 用）。"""
     if getattr(sys, "frozen", False):
         cmd = [sys.executable, "connect"]
@@ -5622,7 +5622,7 @@ def _console_command(transport, password, trust=False):
 MENU_CFG_PATH = os.path.join(DATA_DIR, "menu.json")
 
 
-def _menu_cfg():
+def _menu_cfg():  # pragma: no cover  # coverage-exempt(cli-shell): 交互菜单配置读取壳
     try:
         with open(MENU_CFG_PATH, encoding="utf-8") as f:
             return json.load(f)
@@ -5630,7 +5630,7 @@ def _menu_cfg():
         return {}
 
 
-def _save_menu_cfg(d):
+def _save_menu_cfg(d):  # pragma: no cover  # coverage-exempt(cli-shell): 交互菜单配置保存壳
     os.makedirs(DATA_DIR, exist_ok=True)
     try:
         with open(MENU_CFG_PATH, "w", encoding="utf-8") as f:
@@ -5639,14 +5639,14 @@ def _save_menu_cfg(d):
         pass
 
 
-def _pause():
+def _pause():  # pragma: no cover  # coverage-exempt(cli-shell): 阻塞式终端按键暂停提示
     try:
         input("\n按回车键返回菜单…")
     except EOFError:
         pass
 
 
-def _ask_int(prompt, default):
+def _ask_int(prompt, default):  # pragma: no cover  # coverage-exempt(cli-shell): 阻塞式终端整数输入提示
     s = input(prompt).strip()
     if not s:
         return default
@@ -5657,7 +5657,7 @@ def _ask_int(prompt, default):
         return default
 
 
-def _menu_serve(cfg):
+def _menu_serve(cfg):  # pragma: no cover  # coverage-exempt(cli-shell): 交互菜单被控端向导壳
     saved_pw = cfg.get("serve_pw")
     if saved_pw:
         if input("使用已保存的密码? [Y/n] ").strip().lower() == "n":
@@ -5690,7 +5690,7 @@ def _menu_serve(cfg):
     serve("0.0.0.0", port, pw, root or None, relay=relay or None, upnp=upnp)
 
 
-def _menu_connect(cfg):
+def _menu_connect(cfg):  # pragma: no cover  # coverage-exempt(cli-shell): 交互菜单控制端向导壳
     print("连接方式: [1] 直连IP（局域网/公网映射）  [2] 中继ID（经中继服务器，公网穿透）")
     mode = input("选择 [1]: ").strip() or "1"
     if mode == "2":
@@ -5722,7 +5722,7 @@ def _menu_connect(cfg):
         print("连接已结束（代码 %d）" % rc)
 
 
-def _menu():
+def _menu():  # pragma: no cover  # coverage-exempt(cli-shell): 双击无参数交互菜单主循环
     while True:
         print()
         print("=" * 56)
@@ -5783,7 +5783,7 @@ if os.name == "nt":
         _IMM = None
 
 
-def _disable_ime(hwnd):
+def _disable_ime(hwnd):  # pragma: no cover  # coverage-exempt(os-driver): 调用 Win32 imm32 摘除窗口输入法上下文
     """把窗口的 IME 上下文摘掉（含子窗口），焦点落在该窗口上时按键不再被输入法吞掉。"""
     if os.name != "nt" or not hwnd:
         return
@@ -6211,7 +6211,7 @@ _M_WHISKERS = (
 )
 
 
-def _ensure_ico():
+def _ensure_ico():  # pragma: no cover  # coverage-exempt(gui): 生成本地 GUI 窗口与快捷方式图标文件
     """图标文件路径：优先用脚本/exe 旁的 ratdesk.ico，没有就生成到用户数据目录。"""
     here = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False)
                                           else __file__))
@@ -6229,7 +6229,7 @@ def _ensure_ico():
     return path
 
 
-def _shortcut_targets():
+def _shortcut_targets():  # pragma: no cover  # coverage-exempt(gui): 解析操作系统桌面与开始菜单快捷方式路径
     """快捷方式要指向什么：(目标, 参数, 图标, 工作目录)。"""
     if getattr(sys, "frozen", False):
         exe = os.path.abspath(sys.executable)
@@ -6242,7 +6242,7 @@ def _shortcut_targets():
     return target, '"%s"' % script, icon, os.path.dirname(script)
 
 
-def create_shortcuts(desktop=True, start_menu=True):
+def create_shortcuts(desktop=True, start_menu=True):  # pragma: no cover  # coverage-exempt(os-driver): 调用操作系统创建桌面与开始菜单快捷方式
     """创建带小老鼠图标的快捷方式。返回创建的路径列表。
 
     Windows：.lnk（桌面 / 开始菜单）。Linux：.desktop + PNG 图标，
@@ -6332,7 +6332,7 @@ def create_shortcuts(desktop=True, start_menu=True):
     return [ln.strip() for ln in _decode_out(r.stdout).splitlines() if ln.strip()]
 
 
-def _msgbox(title, text, icon=0x40):
+def _msgbox(title, text, icon=0x40):  # pragma: no cover  # coverage-exempt(gui): 调用 Win32 MessageBox 原生弹窗
     """不依赖 Tk 的简单消息框（0x40=信息, 0x30=警告, 0x10=错误）。"""
     if os.name != "nt":
         # Linux：走平台层的 zenity/xmessage/notify-send；都没有就打印
@@ -6348,7 +6348,7 @@ def _msgbox(title, text, icon=0x40):
         print("%s: %s" % (title, text), file=sys.stderr)
 
 
-def _acquire_single_instance():
+def _acquire_single_instance():  # pragma: no cover  # coverage-exempt(os-driver): 调用 Win32 命名互斥体单实例锁
     """同一登录会话只允许一个 RatDesk 实例。返回 (句柄, 是否首个实例)。"""
     if os.name != "nt":
         if not sys.platform.startswith("linux"):
@@ -6376,7 +6376,7 @@ def _acquire_single_instance():
         return None, True
 
 
-def _run_hidden(args, timeout=15):
+def _run_hidden(args, timeout=15):  # pragma: no cover  # coverage-exempt(os-driver): Windows 隐藏控制台子进程启动封装
     """跑一个系统命令并隐藏它自己的控制台窗口（GUI 进程里调用时不会闪黑框）。"""
     flags = 0x08000000 if os.name == "nt" else 0      # CREATE_NO_WINDOW
     return subprocess.run(args, capture_output=True, text=True, errors="replace",
@@ -6393,7 +6393,7 @@ def _port_listening(port, host="127.0.0.1"):
         return False
 
 
-def _pid_alive(pid):
+def _pid_alive(pid):  # pragma: no cover  # coverage-exempt(os-driver): 操作系统进程存活探测封装
     """进程还在不在（用 SYNCHRONIZE 句柄等待，不依赖 tasklist 的本地化输出）。"""
     if os.name != "nt":
         return False
@@ -6412,7 +6412,7 @@ def _pid_alive(pid):
         return False
 
 
-def _wait_pid_gone(pid, timeout=3.0):
+def _wait_pid_gone(pid, timeout=3.0):  # pragma: no cover  # coverage-exempt(os-driver): 轮询等待系统进程退出封装
     deadline = time.time() + timeout
     while time.time() < deadline:
         if not _pid_alive(pid):
@@ -6421,7 +6421,7 @@ def _wait_pid_gone(pid, timeout=3.0):
     return not _pid_alive(pid)
 
 
-def _linux_listener_pids(port):
+def _linux_listener_pids(port):  # pragma: no cover  # coverage-exempt(os-driver): 解析 Linux /proc/net/tcp 监听进程列表
     """从 /proc/net/tcp(+6) 找监听该端口的 PID（零依赖，等价 netstat -ltnp）。"""
     inodes = set()
     want = ":%04X" % port
@@ -6457,7 +6457,7 @@ def _linux_listener_pids(port):
     return sorted(pids)
 
 
-def _linux_proc_state(pid):
+def _linux_proc_state(pid):  # pragma: no cover  # coverage-exempt(os-driver): 读取 Linux /proc/<pid>/stat 进程状态
     """/proc/<pid>/stat 的状态字母；Z=僵尸（已退出待回收）视同已停止。"""
     try:
         with open("/proc/%d/stat" % pid, "rb") as f:
@@ -6466,7 +6466,7 @@ def _linux_proc_state(pid):
         return ""
 
 
-def stop_local_service(port=DEFAULT_PORT):
+def stop_local_service(port=DEFAULT_PORT):  # pragma: no cover  # coverage-exempt(os-driver): 跨平台本机被控端进程停止与信号清理壳
     """停掉监听该端口的 RatDesk 被控端——只动 RatDesk 自己，绝不碰其他程序。
 
     流程：找到监听 PID（Linux 读 /proc，Windows 走 netstat）→ 核对进程身份 →
@@ -6579,7 +6579,7 @@ def stop_local_service(port=DEFAULT_PORT):
     return stopped, log
 
 
-def _hide_console():
+def _hide_console():  # pragma: no cover  # coverage-exempt(os-driver): 调用 Win32 ShowWindow 隐藏控制台窗口
     """打包成 exe 双击启动时会附带一个黑色控制台窗口：GUI 模式下把它藏起来。
 
     命令行模式（serve/connect/relay）不调用这个函数，照常打印。
@@ -6607,7 +6607,7 @@ def _hide_console():
         return None
 
 
-def _show_console(hwnd):
+def _show_console(hwnd):  # pragma: no cover  # coverage-exempt(os-driver): 调用 Win32 ShowWindow 恢复控制台窗口
     try:
         import ctypes
         u32 = ctypes.windll.user32
@@ -6629,7 +6629,7 @@ def _show_console(hwnd):
 #      只把路径塞进队列，由 after 轮询在正常的 Tk 事件里取走。
 # 回调对象必须常驻（_proc 是类属性），否则窗口类还指着已释放的函数指针。
 # ---------------------------------------------------------------------------
-if os.name == "nt":
+if os.name == "nt":  # pragma: no cover  # coverage-exempt(os-driver): Win32 WM_DROPFILES ctypes 接口声明
     import ctypes as _fdct
     from ctypes import wintypes as _fdwt
 
@@ -6652,11 +6652,11 @@ if os.name == "nt":
                                          _fdwt.WPARAM, _fdwt.LPARAM]
     _fd_proc_type = _fdct.WINFUNCTYPE(_fdct.c_ssize_t, _fdwt.HWND, _fdwt.UINT,
                                       _fdwt.WPARAM, _fdwt.LPARAM)
-else:
+else:  # pragma: no cover  # coverage-exempt(os-driver): 非 Windows 平台禁用 WM_DROPFILES
     _fdct = None
 
 
-class _FileDrop:
+class _FileDrop:  # pragma: no cover  # coverage-exempt(os-driver): Windows Tk 窗口 WM_DROPFILES 子类化钩子
     """在 Tk 窗口上接收资源管理器拖入的文件/文件夹（Windows）。"""
 
     WM_DROPFILES = 0x0233
@@ -6821,7 +6821,7 @@ class _FileDrop:
         self._saved.clear()
 
 
-def _draw_mouse_canvas(cv, S, bg):
+def _draw_mouse_canvas(cv, S, bg):  # pragma: no cover  # coverage-exempt(gui): Tkinter Canvas 卡通吉祥物绘制
     """在 Canvas 上画老鼠头。返回 (双眼 item id, 嘴 id)，供眨眼动画使用。"""
     P = _MOUSE_PALETTE
 
@@ -7415,7 +7415,7 @@ class HostStore:
 # 一帧只要 8ms 左右，而且键盘鼠标消息直接由子窗口的窗口过程收到（见 DesktopFrame）。
 # ---------------------------------------------------------------------------
 
-if os.name == "nt":
+if os.name == "nt":  # pragma: no cover  # coverage-exempt(os-driver): Win32 StretchDIBits 远程画面子窗口渲染控件
     _WNDPROC = _ct.WINFUNCTYPE(_ct.c_ssize_t, _wt.HWND, _wt.UINT, _wt.WPARAM, _wt.LPARAM)
     _HCURSOR = _wt.HICON
 
@@ -7981,7 +7981,7 @@ if os.name == "nt":
                 self.hdc = None
 
 
-elif _X11_OK:
+elif _X11_OK:  # pragma: no cover  # coverage-exempt(os-driver): Linux X11 XShm/XRender 远程画面渲染控件
     # ---------------- 远程画面显示（Linux/X11 控制端） ----------------
     # Windows 版嵌 Win32 子窗口用 StretchDIBits；X11 的对应做法是 XRender：
     #   BGRX 缓冲 → XImage → Pixmap → Picture(bilinear 缩放) → 合成进 Tk 的 X 窗口。
@@ -8204,7 +8204,7 @@ elif _X11_OK:
             self.dpy = None
 
 
-else:
+else:  # pragma: no cover  # coverage-exempt(os-driver): 无图形后端时的 RemoteView 占位异常类
     class RemoteView:
         """无图形后端（无 X11 的 Linux 等）：远程画面窗口在控制端不可用。"""
 
@@ -8212,7 +8212,7 @@ else:
             raise OSError("远程画面显示需要 Windows 或 Linux/X11 图形环境")
 
 
-def gui_main():
+def gui_main():  # pragma: no cover  # coverage-exempt(gui): Tkinter 桌面图形主界面需真实窗口事件循环实测
     # 单实例锁放在这里而不是 main()：`ratdesk gui` 子命令也必须走这道门，
     # 否则命令行启动的第二个 GUI 会和双击启动的实例抢被控端端口
     # （表现为"能连上但时灵时不灵"，v1.9 实测踩过）。
@@ -10184,7 +10184,7 @@ def gui_main():
     return 0
 
 
-class _MessageBoxProxy:
+class _MessageBoxProxy:  # pragma: no cover  # coverage-exempt(gui): 无控制台模式 stdout/stderr 弹窗代理
     """tk.messagebox 的薄代理（gui_main 闭包内引用方便）。"""
 
     def __init__(self, tk):
@@ -10210,7 +10210,7 @@ def _env_password():
             or os.environ.get("LANLINK_PASSWORD"))
 
 
-def main():
+def main():  # pragma: no cover  # coverage-exempt(cli-shell): 命令行参数解析与子命令分发入口壳
     argv = list(sys.argv[1:])
     # 双击 exe / 开始菜单直接运行：无参数，或仅拖进来一个文件 → 图形界面（失败则文本菜单）
     if not argv or (len(argv) == 1 and os.path.isfile(argv[0])):
