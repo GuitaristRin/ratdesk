@@ -1023,6 +1023,7 @@ class TestServerClientRelayAndDesktop(_IsolatedServerBase):
                     mock.patch.object(ratdesk, "_physical_desktop", return_value=(16, 16), create=True), \
                     mock.patch.object(ratdesk, "_capture_block_state", return_value=("locked", "锁屏"), create=True), \
                     mock.patch.object(ratdesk, "cursor_shape", side_effect=["arrow", "hand"] + ["hand"] * 40, create=True), \
+                    mock.patch.object(ratdesk, "cursor_state", side_effect=[("arrow", 1, 2, True), ("hand", 3, 4, True)] + [("hand", 3, 4, True)] * 40, create=True), \
                     mock.patch.object(ratdesk, "clip_get_text", return_value="srv-clip", create=True), \
                     mock.patch.object(ratdesk, "clip_set_text", return_value=None, create=True), \
                     mock.patch.object(ratdesk, "inject_move_abs", side_effect=lambda x, y: injected.append(("mm", x, y)), create=True), \
@@ -1232,6 +1233,7 @@ class TestServerClientRelayAndDesktop(_IsolatedServerBase):
             rth.start()
             with mock.patch.object(ratdesk, "_Grabber", _SlowGrabber, create=True), \
                     mock.patch.object(ratdesk, "cursor_shape", return_value="arrow", create=True), \
+                    mock.patch.object(ratdesk, "cursor_state", return_value=("arrow", 1, 2, True), create=True), \
                     mock.patch.object(ratdesk, "_hsleep", lambda s: None), \
                     mock.patch.object(ratdesk, "_wait_wake", lambda ev, t: False), \
                     mock.patch("time.perf_counter", side_effect=fake_perf):

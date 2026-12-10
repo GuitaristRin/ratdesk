@@ -5263,7 +5263,7 @@ class Cli:
                         if i is None or errors:
                             return
                         ent = big[i]
-                        rp = base.rstrip("\\/") + "\\" + ent["rel"].replace("/", "\\")
+                        rp = base.rstrip("\\/") + "/" + ent["rel"].replace("\\", "/")
                         lp = os.path.join(lbase, *ent["rel"].split("/"))
                         rr = self.call("get_file", path=rp,
                                        nstreams=streams or auto_streams(ent["size"]))
