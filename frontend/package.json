@@ -7,6 +7,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vue-tsc --noEmit && vite build && node scripts/offline.mjs",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:coverage": "node --experimental-strip-types --experimental-test-coverage --test-coverage-lines=85 --test tests/*.test.ts",
     "test:ui": "node tests/preview.mjs",
     "desktop:build": "node scripts/build-native.mjs",
     "test:desktop": "node tests/desktop-preview.mjs",
